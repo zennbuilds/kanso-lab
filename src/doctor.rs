@@ -9,6 +9,26 @@ use crate::util::{
     run_capture,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HypervisorBackend {
+    Kvm,
+    Whpx,
+    Hvf,
+    None,
+}
+
+impl HypervisorBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Kvm => "kvm",
+            Self::Whpx => "whpx",
+            Self::Hvf => "hvf",
+            Self::None => "none",
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct DoctorReport {
     pub os: String,
@@ -20,6 +40,8 @@ pub struct DoctorReport {
     pub docker_running: bool,
     pub sandbox_image_built: bool,
     pub kvm_available: bool,
+    pub hypervisor_available: bool,
+    pub hypervisor_backend: HypervisorBackend,
     pub qemu_installed: bool,
     pub qemu_img_installed: bool,
     pub ovmf_code: Option<String>,
@@ -29,41 +51,208 @@ pub struct DoctorReport {
     pub configured_vm: Option<bool>,
 }
 
-pub fn find_ovmf_pair() -> Option<(PathBuf, PathBuf)> {
-    let candidates = [
-        (
-            "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
-            "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
-        ),
-        (
-            "/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd",
-            "/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd",
-        ),
-        (
-            "/usr/share/edk2/x64/OVMF_CODE.fd",
-            "/usr/share/edk2/x64/OVMF_VARS.fd",
-        ),
-        (
-            "/usr/share/OVMF/OVMF_CODE_4M.fd",
-            "/usr/share/OVMF/OVMF_VARS_4M.fd",
-        ),
-        (
-            "/usr/share/OVMF/OVMF_CODE.fd",
-            "/usr/share/OVMF/OVMF_VARS.fd",
-        ),
-        (
-            "/usr/share/qemu/edk2-x86_64-code.fd",
-            "/usr/share/qemu/edk2-i386-vars.fd",
-        ),
-    ];
-    for (code, vars) in candidates {
-        let c = Path::new(code);
-        let v = Path::new(vars);
-        if c.is_file() && v.is_file() {
-            return Some((c.to_path_buf(), v.to_path_buf()));
+pub fn find_qemu_tool(name: &str) -> Option<PathBuf> {
+    if let Ok(path) = which::which(name) {
+        return Some(path);
+    }
+    if cfg!(windows) {
+        let exe = if name.ends_with(".exe") {
+            name.to_string()
+        } else {
+            format!("{name}.exe")
+        };
+        let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+        let pf_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+        for base in [
+            pf.as_deref(),
+            Some(Path::new(r"C:\Program Files")),
+            pf_x86.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let candidate = base.join("qemu").join(&exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
+}
+
+pub fn ovmf_candidates(
+    os: &str,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+) -> Vec<(PathBuf, PathBuf)> {
+    if os == "windows" {
+        let mut bases: Vec<PathBuf> = Vec::new();
+        for candidate in [
+            program_files,
+            Some(Path::new(r"C:\Program Files")),
+            program_files_x86,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !bases.iter().any(|b| b == candidate) {
+                bases.push(candidate.to_path_buf());
+            }
+        }
+        let mut out = Vec::new();
+        for base in bases {
+            let share = base.join("qemu").join("share");
+            out.push((
+                share.join("edk2-x86_64-code.fd"),
+                share.join("edk2-i386-vars.fd"),
+            ));
+            out.push((
+                share.join("edk2-x86_64-code.fd"),
+                share.join("OVMF_VARS.fd"),
+            ));
+            out.push((share.join("OVMF_CODE.fd"), share.join("OVMF_VARS.fd")));
+        }
+        return out;
+    }
+
+    let mut out = vec![
+        (
+            PathBuf::from("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
+            PathBuf::from("/usr/share/edk2/x64/OVMF_VARS.4m.fd"),
+        ),
+        (
+            PathBuf::from("/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd"),
+            PathBuf::from("/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd"),
+        ),
+        (
+            PathBuf::from("/usr/share/edk2/x64/OVMF_CODE.fd"),
+            PathBuf::from("/usr/share/edk2/x64/OVMF_VARS.fd"),
+        ),
+        (
+            PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.fd"),
+            PathBuf::from("/usr/share/OVMF/OVMF_VARS_4M.fd"),
+        ),
+        (
+            PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
+            PathBuf::from("/usr/share/OVMF/OVMF_VARS.fd"),
+        ),
+        (
+            PathBuf::from("/usr/share/qemu/edk2-x86_64-code.fd"),
+            PathBuf::from("/usr/share/qemu/edk2-i386-vars.fd"),
+        ),
+    ];
+    if os == "macos" {
+        out.push((
+            PathBuf::from("/opt/homebrew/share/qemu/edk2-x86_64-code.fd"),
+            PathBuf::from("/opt/homebrew/share/qemu/edk2-i386-vars.fd"),
+        ));
+        out.push((
+            PathBuf::from("/usr/local/share/qemu/edk2-x86_64-code.fd"),
+            PathBuf::from("/usr/local/share/qemu/edk2-i386-vars.fd"),
+        ));
+    }
+    out
+}
+
+pub fn find_ovmf_pair_in(candidates: &[(PathBuf, PathBuf)]) -> Option<(PathBuf, PathBuf)> {
+    for (code, vars) in candidates {
+        if code.is_file() && vars.is_file() {
+            return Some((code.clone(), vars.clone()));
+        }
+    }
+    None
+}
+
+pub fn find_ovmf_pair() -> Option<(PathBuf, PathBuf)> {
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let pf_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    let candidates = ovmf_candidates(std::env::consts::OS, pf.as_deref(), pf_x86.as_deref());
+    find_ovmf_pair_in(&candidates)
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn whpx_available() -> bool {
+    // Query WinHvPlatform.dll directly so standard (non-admin) users can detect WHPX.
+    use std::ffi::{c_char, c_void};
+
+    type WhvGetCapabilityFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExA(
+            lp_lib_file_name: *const c_char,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    const WHV_CAPABILITY_CODE_HYPERVISOR_PRESENT: u32 = 0;
+
+    unsafe {
+        let module = LoadLibraryExA(
+            c"WinHvPlatform.dll".as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if module.is_null() {
+            return false;
+        }
+        let proc = GetProcAddress(module, c"WHvGetCapability".as_ptr());
+        if proc.is_null() {
+            FreeLibrary(module);
+            return false;
+        }
+        let get_capability: WhvGetCapabilityFn = std::mem::transmute(proc);
+        let mut present: i32 = 0;
+        let mut written: u32 = 0;
+        let hr = get_capability(
+            WHV_CAPABILITY_CODE_HYPERVISOR_PRESENT,
+            std::ptr::from_mut(&mut present).cast::<c_void>(),
+            std::mem::size_of::<i32>() as u32,
+            &mut written,
+        );
+        FreeLibrary(module);
+        hr == 0 && present != 0
+    }
+}
+
+fn hypervisor_backend_for(os: &str, arch: &str, available: bool) -> HypervisorBackend {
+    if !available {
+        return HypervisorBackend::None;
+    }
+    match (os, arch) {
+        ("linux", "x86_64") => HypervisorBackend::Kvm,
+        ("windows", "x86_64") => HypervisorBackend::Whpx,
+        ("macos", "x86_64") => HypervisorBackend::Hvf,
+        _ => HypervisorBackend::None,
+    }
+}
+
+pub fn detect_hypervisor() -> (HypervisorBackend, bool) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let raw_available = Path::new("/dev/kvm").exists();
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let raw_available = whpx_available();
+
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let raw_available = run_capture("sysctl", &["-n", "kern.hv_support"])
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
+        .unwrap_or(false);
+
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "x86_64")
+    )))]
+    let raw_available = false;
+
+    let backend =
+        hypervisor_backend_for(std::env::consts::OS, std::env::consts::ARCH, raw_available);
+    (backend, backend != HypervisorBackend::None)
 }
 
 pub fn collect_report(paths: &LabPaths) -> DoctorReport {
@@ -78,8 +267,9 @@ pub fn collect_report(paths: &LabPaths) -> DoctorReport {
             .map(|o| o.status.success())
             .unwrap_or(false);
     let kvm_available = cfg!(target_os = "linux") && Path::new("/dev/kvm").exists();
-    let qemu_installed = command_exists("qemu-system-x86_64");
-    let qemu_img_installed = command_exists("qemu-img");
+    let (hypervisor_backend, hypervisor_available) = detect_hypervisor();
+    let qemu_installed = find_qemu_tool("qemu-system-x86_64").is_some();
+    let qemu_img_installed = find_qemu_tool("qemu-img").is_some();
     let ovmf_code = find_ovmf_pair().map(|(c, _)| c.display().to_string());
     let golden_vm_ready = paths.vm_golden_disk().is_file() && paths.vm_golden_ovmf_vars().is_file();
     let cfg = paths.load_config().ok().flatten();
@@ -99,6 +289,8 @@ pub fn collect_report(paths: &LabPaths) -> DoctorReport {
         docker_running,
         sandbox_image_built,
         kvm_available,
+        hypervisor_available,
+        hypervisor_backend,
         qemu_installed,
         qemu_img_installed,
         ovmf_code,
@@ -138,8 +330,24 @@ pub fn run(paths: &LabPaths, json: bool) -> Result<()> {
         yes_no(report.sandbox_image_built)
     );
     println!();
-    println!("VM (official-ISO KVM virtual machine):");
-    println!("  /dev/kvm:           {}", yes_no(report.kvm_available));
+    let hv_status = match (
+        report.hypervisor_available,
+        report.os.as_str(),
+        report.arch.as_str(),
+    ) {
+        (true, _, _) => format!("ok ({})", report.hypervisor_backend.as_str()),
+        (false, "macos", "aarch64") => {
+            "unavailable (Apple Silicon cannot accelerate x86_64; use `kanso-lab sandbox`)"
+                .to_string()
+        }
+        (false, "windows", "x86_64") => {
+            "missing (enable \"Windows Hypervisor Platform\" feature)".to_string()
+        }
+        (false, "linux", "x86_64") => "missing (/dev/kvm)".to_string(),
+        (false, _, _) => format!("missing ({})", report.hypervisor_backend.as_str()),
+    };
+    println!("VM (official-ISO hardware-accelerated virtual machine):");
+    println!("  Hypervisor:         {hv_status}");
     println!("  qemu-system-x86_64: {}", yes_no(report.qemu_installed));
     println!(
         "  qemu-img:           {}",
@@ -159,5 +367,97 @@ fn yes_no(ok: bool) -> &'static str {
         "ok"
     } else {
         "missing"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn resolves_windows_ovmf_candidates() {
+        let defaults = ovmf_candidates("windows", None, None);
+        assert!(defaults.iter().any(|(code, vars)| {
+            let c = code.to_string_lossy();
+            let v = vars.to_string_lossy();
+            c.contains(r"C:\Program Files")
+                && c.ends_with("edk2-x86_64-code.fd")
+                && v.ends_with("edk2-i386-vars.fd")
+        }));
+        assert!(defaults
+            .iter()
+            .any(|(_, vars)| vars.to_string_lossy().ends_with("OVMF_VARS.fd")));
+
+        let custom = ovmf_candidates("windows", Some(Path::new(r"D:\Apps")), None);
+        assert!(custom.iter().any(|(code, _)| {
+            let c = code.to_string_lossy();
+            c.contains(r"D:\Apps") && c.ends_with("edk2-x86_64-code.fd")
+        }));
+    }
+
+    #[test]
+    fn finds_ovmf_pair_in_temp_windows_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("qemu").join("share");
+        fs::create_dir_all(&share).unwrap();
+        let code = share.join("edk2-x86_64-code.fd");
+        let vars_fallback = share.join("OVMF_VARS.fd");
+        let vars_preferred = share.join("edk2-i386-vars.fd");
+        fs::write(&code, b"code").unwrap();
+        fs::write(&vars_fallback, b"vars").unwrap();
+
+        let candidates = ovmf_candidates("windows", Some(tmp.path()), None);
+        assert_eq!(
+            find_ovmf_pair_in(&candidates),
+            Some((code.clone(), vars_fallback))
+        );
+
+        fs::write(&vars_preferred, b"vars").unwrap();
+        assert_eq!(find_ovmf_pair_in(&candidates), Some((code, vars_preferred)));
+    }
+
+    #[test]
+    fn maps_hypervisor_backends_by_platform() {
+        assert_eq!(
+            hypervisor_backend_for("linux", "x86_64", true),
+            HypervisorBackend::Kvm
+        );
+        assert_eq!(
+            hypervisor_backend_for("windows", "x86_64", true),
+            HypervisorBackend::Whpx
+        );
+        assert_eq!(
+            hypervisor_backend_for("macos", "x86_64", true),
+            HypervisorBackend::Hvf
+        );
+        assert_eq!(
+            hypervisor_backend_for("macos", "aarch64", true),
+            HypervisorBackend::None
+        );
+        assert_eq!(
+            hypervisor_backend_for("windows", "x86_64", false),
+            HypervisorBackend::None
+        );
+    }
+
+    #[test]
+    fn serializes_hypervisor_backend_names() {
+        assert_eq!(
+            serde_json::to_string(&HypervisorBackend::Kvm).unwrap(),
+            "\"kvm\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HypervisorBackend::Whpx).unwrap(),
+            "\"whpx\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HypervisorBackend::Hvf).unwrap(),
+            "\"hvf\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HypervisorBackend::None).unwrap(),
+            "\"none\""
+        );
     }
 }

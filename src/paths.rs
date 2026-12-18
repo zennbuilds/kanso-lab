@@ -36,7 +36,7 @@ pub struct VmLease {
     pub ssh_user: String,
     pub ram_mb: u32,
     pub cpus: u32,
-    pub qmp_socket: PathBuf,
+    pub qmp_port: u16,
     pub overlay_disk: PathBuf,
     pub ovmf_vars: PathBuf,
     pub iso_path: Option<PathBuf>,
@@ -263,5 +263,31 @@ mod tests {
         fs::create_dir_all(tmp.path().join("scripts")).unwrap();
         fs::create_dir_all(tmp.path().join("themes")).unwrap();
         assert!(resolve_repo_root(Some(tmp.path())).is_ok());
+    }
+
+    #[test]
+    fn vm_lease_serializes_qmp_port() {
+        let lease = VmLease {
+            name: "win-test".into(),
+            pid: 4242,
+            ssh_port: 2222,
+            vnc_port: 5901,
+            ssh_user: "kanso".into(),
+            ram_mb: 4096,
+            cpus: 2,
+            qmp_port: 4444,
+            overlay_disk: PathBuf::from("overlay.qcow2"),
+            ovmf_vars: PathBuf::from("OVMF_VARS.fd"),
+            iso_path: None,
+            created_unix: 1_700_000_000,
+        };
+        let json = serde_json::to_string(&lease).unwrap();
+        assert!(json.contains("\"qmp_port\":4444"));
+        assert!(!json.contains("qmp_socket"));
+
+        let decoded: VmLease = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.qmp_port, 4444);
+        assert_eq!(decoded.name, "win-test");
+        assert_eq!(decoded.ssh_port, 2222);
     }
 }

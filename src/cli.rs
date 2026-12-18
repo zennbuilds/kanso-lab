@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "kanso-lab",
     version,
-    about = "Lightweight headless Wayland sandbox and KVM VM harness for Kanso OS development"
+    about = "Lightweight headless Wayland sandbox and hardware-accelerated VM harness for Kanso OS development"
 )]
 pub struct Cli {
     /// Emit machine-readable JSON output
@@ -19,16 +19,16 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Interactive setup to enable headless Wayland Sandbox, KVM VM, or both (and install the agent skill)
+    /// Interactive setup to enable headless Wayland Sandbox, VM, or both (and install the agent skill)
     Setup(SetupArgs),
-    /// Check host readiness (Docker, KVM/QEMU, OVMF, host RAM, installed skill)
+    /// Check host readiness (Docker, KVM/WHPX/HVF, QEMU, OVMF, host RAM, installed skill)
     Doctor,
     /// Lightweight headless Wayland + GTK4 container sandboxes (fast, parallel, cross-platform)
     Sandbox {
         #[command(subcommand)]
         action: SandboxCommand,
     },
-    /// Official-ISO KVM virtual machines (full system, installer, greeter, root helpers)
+    /// Official-ISO virtual machines (Linux KVM, Windows WHPX, Intel macOS HVF)
     Vm {
         #[command(subcommand)]
         action: VmCommand,
@@ -42,7 +42,7 @@ pub struct SetupArgs {
     /// Enable headless Wayland container sandboxes
     #[arg(long)]
     pub sandbox: bool,
-    /// Enable full KVM virtual machines (Linux KVM)
+    /// Enable full virtual machines (Linux KVM / Windows WHPX / Intel macOS HVF)
     #[arg(long)]
     pub vm: bool,
     /// Enable both sandbox and VM
@@ -187,7 +187,7 @@ impl MouseButton {
 
 #[derive(Debug, Subcommand)]
 pub enum VmCommand {
-    /// Initialize the golden KVM VM base image from an official Kanso OS ISO
+    /// Initialize the golden VM base image from an official Kanso OS ISO
     Init {
         /// Path to a downloaded kanso-os-*.iso file
         #[arg(long)]
@@ -207,6 +207,9 @@ pub enum VmCommand {
         /// Overwrite an existing golden image
         #[arg(long)]
         force: bool,
+        /// Fall back to software TCG emulation if hardware acceleration is unavailable (slow)
+        #[arg(long)]
+        allow_tcg: bool,
     },
     /// Claim an isolated disposable VM (CoW overlay from golden image, or direct live ISO)
     Claim {
@@ -227,6 +230,9 @@ pub enum VmCommand {
         /// Override host RAM concurrency guard
         #[arg(long)]
         force: bool,
+        /// Fall back to software TCG emulation if hardware acceleration is unavailable (slow)
+        #[arg(long)]
+        allow_tcg: bool,
     },
     /// Sync a local kanso-os checkout into a claimed VM over SSH
     Sync {
