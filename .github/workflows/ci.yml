@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      - name: Release build
+        run: cargo build --release --locked
+
+  scripts:
+    name: Shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint shell scripts
+        run: shellcheck init.sh docker/entrypoint.sh
+
+  sandbox-image:
+    name: Headless Wayland Sandbox Smoke Test & Publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build kanso-lab binary
+        run: cargo build --release --locked
+
+      - name: Build 2-stage sandbox Docker image
+        run: ./target/release/kanso-lab sandbox build --context docker
+
+      - name: Smoke test headless Wayland + grim + input
+        run: |
+          ./target/release/kanso-lab --json sandbox start ci-smoke
+          ./target/release/kanso-lab --json sandbox state ci-smoke
+          ./target/release/kanso-lab --json sandbox screenshot ci-smoke --out /tmp/smoke.png --grid
+          test -s /tmp/smoke.png
+          ./target/release/kanso-lab --json sandbox click ci-smoke 200 200
+          ./target/release/kanso-lab --json sandbox key ci-smoke Escape
+          ./target/release/kanso-lab --json sandbox stop ci-smoke
+
+      - name: Push prebuilt sandbox image to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push ghcr.io/zennbuilds/kanso-lab-sandbox:latest

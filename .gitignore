@@ -1,0 +1,6 @@
+/target
+/Cargo.lock.bak
+*.qcow2
+*.iso
+*.png
+.DS_Store

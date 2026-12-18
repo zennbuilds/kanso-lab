@@ -1,0 +1,83 @@
+# Stage 1: compile tiny Wayland virtual-pointer helper (no gcc/make kept in final image).
+FROM archlinux:base-devel AS builder
+
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+RUN pacman -Syu --noconfirm --needed \
+        wayland \
+        wayland-protocols \
+        wlr-protocols \
+    && pacman -Scc --noconfirm \
+    && rm -rf /var/cache/pacman/pkg/*
+
+COPY wl_pointer.c /tmp/wl_pointer.c
+RUN wayland-scanner client-header \
+        /usr/share/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml \
+        /tmp/wlr-virtual-pointer-unstable-v1-client-protocol.h \
+    && wayland-scanner private-code \
+        /usr/share/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml \
+        /tmp/wlr-virtual-pointer-unstable-v1-protocol.c \
+    && gcc -O2 -Wall -Wextra \
+        -I/tmp \
+        /tmp/wl_pointer.c \
+        /tmp/wlr-virtual-pointer-unstable-v1-protocol.c \
+        -lwayland-client -lm \
+        -o /usr/local/bin/kanso-wl-pointer
+
+# Stage 2: lean runtime-only headless Wayland + GTK4 sandbox.
+# Runs in parallel on Linux, macOS, Windows, and cloud runners without /dev/kvm or /dev/dri.
+FROM archlinux:base
+
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+RUN set -e; \
+    for attempt in 1 2; do \
+        pacman -Syu --noconfirm --needed \
+            adwaita-icon-theme \
+            cairo \
+            dbus \
+            gdk-pixbuf2 \
+            grim \
+            gtk4 \
+            gtk4-layer-shell \
+            hicolor-icon-theme \
+            libadwaita \
+            noto-fonts \
+            pango \
+            pixman \
+            python \
+            python-cairo \
+            python-gobject \
+            python-pillow \
+            sway \
+            ttf-dejavu \
+            wayland \
+            wl-clipboard \
+            wtype \
+            xdg-utils \
+        && break; \
+        if [ "$attempt" -eq 2 ]; then exit 1; fi; \
+        sleep 3; \
+    done; \
+    (setcap -r /usr/bin/sway 2>/dev/null || true); \
+    pacman -Scc --noconfirm; \
+    rm -rf /var/cache/pacman/pkg/*
+
+COPY --from=builder /usr/local/bin/kanso-wl-pointer /usr/local/bin/kanso-wl-pointer
+
+RUN useradd -m -s /bin/bash lab \
+    && mkdir -p /usr/lib/kanso/scripts /usr/lib/kanso/libexec /usr/lib/kanso/themes \
+                /usr/share/kanso/settings /usr/share/kanso/themes /usr/share/kanso/wallpapers \
+                /usr/share/kanso/shell /usr/share/kanso/icons /usr/share/kanso/catalog \
+                /usr/share/kanso/brand /workspace \
+    && chown -R lab:lab /usr/lib/kanso /usr/share/kanso /workspace
+
+COPY entrypoint.sh /usr/local/bin/kanso-lab-entrypoint.sh
+RUN chmod 755 /usr/local/bin/kanso-lab-entrypoint.sh
+
+USER lab
+WORKDIR /home/lab
+
+ENTRYPOINT ["/usr/local/bin/kanso-lab-entrypoint.sh"]

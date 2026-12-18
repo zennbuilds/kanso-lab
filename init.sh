@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO="zennbuilds/kanso-lab"
+BIN_DIR="${HOME}/.local/bin"
+BIN_PATH="${BIN_DIR}/kanso-lab"
+
+mkdir -p "${BIN_DIR}"
+
+detect_target() {
+  local os arch
+  os="$(uname -s)"
+  arch="$(uname -m)"
+  case "${os}:${arch}" in
+    Linux:x86_64)        printf 'x86_64-unknown-linux-gnu' ;;
+    Linux:aarch64|Linux:arm64) printf 'aarch64-unknown-linux-gnu' ;;
+    Darwin:arm64)        printf 'aarch64-apple-darwin' ;;
+    Darwin:x86_64)       printf 'x86_64-apple-darwin' ;;
+    *)                   return 1 ;;
+  esac
+}
+
+install_from_release() {
+  local target version url tmpdir
+  target="$(detect_target)" || return 1
+  command -v curl >/dev/null 2>&1 || return 1
+  command -v tar >/dev/null 2>&1 || return 1
+
+  version="${KANSO_LAB_VERSION:-latest}"
+  if [[ "${version}" == "latest" ]]; then
+    url="https://github.com/${REPO}/releases/latest/download/kanso-lab-${target}.tar.gz"
+  else
+    url="https://github.com/${REPO}/releases/download/${version}/kanso-lab-${target}.tar.gz"
+  fi
+
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "${tmpdir}"' RETURN
+  if curl -fsSL "${url}" -o "${tmpdir}/kanso-lab.tar.gz" 2>/dev/null; then
+    tar -xzf "${tmpdir}/kanso-lab.tar.gz" -C "${tmpdir}"
+    install -m 755 "${tmpdir}/kanso-lab" "${BIN_PATH}"
+    return 0
+  fi
+  return 1
+}
+
+install_from_source() {
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -f "${script_dir}/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+    echo "Building kanso-lab from local checkout..."
+    cargo build --release --manifest-path "${script_dir}/Cargo.toml"
+    install -m 755 "${script_dir}/target/release/kanso-lab" "${BIN_PATH}"
+    return 0
+  fi
+  if command -v cargo >/dev/null 2>&1; then
+    echo "Installing kanso-lab from GitHub source via cargo..."
+    cargo install --git "https://github.com/${REPO}.git" --root "${HOME}/.local" --locked
+    return 0
+  fi
+  return 1
+}
+
+if [[ "${KANSO_LAB_FROM_SOURCE:-0}" == "1" ]]; then
+  install_from_source
+elif ! install_from_release; then
+  install_from_source || {
+    echo "error: could not download a prebuilt kanso-lab binary and cargo is not installed." >&2
+    echo "Install Rust from https://rustup.rs/ or download a binary from https://github.com/${REPO}/releases" >&2
+    exit 1
+  }
+fi
+
+echo "Installed kanso-lab to ${BIN_PATH}"
+case ":${PATH}:" in
+  *":${BIN_DIR}:"*) ;;
+  *) echo "Add ${BIN_DIR} to your PATH to invoke \`kanso-lab\` directly." ;;
+esac
+
+exec "${BIN_PATH}" setup "$@"
