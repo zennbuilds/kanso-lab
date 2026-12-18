@@ -1,18 +1,9 @@
-mod cli;
-mod doctor;
-mod grid;
-mod paths;
-mod sandbox;
-mod setup;
-mod uninstall;
-mod util;
-mod vm;
-
 use anyhow::Result;
 use clap::Parser;
 
-use crate::cli::{Cli, Command};
-use crate::paths::LabPaths;
+use kanso_lab::cli::{Cli, Command};
+use kanso_lab::paths::LabPaths;
+use kanso_lab::{doctor, sandbox, setup, uninstall, vm};
 
 fn main() {
     if let Err(err) = run() {

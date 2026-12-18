@@ -25,9 +25,9 @@ struct UninstallSummary {
 }
 
 #[derive(Debug, Clone)]
-struct DepRemovalPlan {
-    label: &'static str,
-    command: Vec<String>,
+pub struct DepRemovalPlan {
+    pub label: &'static str,
+    pub command: Vec<String>,
 }
 
 pub fn run(paths: &LabPaths, args: &UninstallArgs, json: bool) -> Result<()> {
@@ -213,7 +213,7 @@ pub fn run(paths: &LabPaths, args: &UninstallArgs, json: bool) -> Result<()> {
 
     // 5. Optional uninstall audit log export
     if let Some(ref log_path) = args.save_log {
-        write_audit_log(log_path, &summary)?;
+        write_audit_log("kanso-lab", log_path, summary.dry_run, &summary.actions)?;
         summary.saved_log = Some(log_path.display().to_string());
     } else if !args.dry_run && !args.yes && !json && !summary.actions.is_empty() {
         println!();
@@ -227,7 +227,7 @@ pub fn run(paths: &LabPaths, args: &UninstallArgs, json: bool) -> Result<()> {
             } else {
                 PathBuf::from(entered)
             };
-            write_audit_log(&dest, &summary)?;
+            write_audit_log("kanso-lab", &dest, summary.dry_run, &summary.actions)?;
             println!("Saved uninstall log to {}", dest.display());
             summary.saved_log = Some(dest.display().to_string());
         }
@@ -258,7 +258,12 @@ fn record_action(actions: &mut Vec<String>, entry: String, json: bool) {
     actions.push(entry);
 }
 
-fn write_audit_log(path: &Path, summary: &UninstallSummary) -> Result<()> {
+pub fn write_audit_log(
+    tool_name: &str,
+    path: &Path,
+    dry_run: bool,
+    actions: &[String],
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -268,26 +273,85 @@ fn write_audit_log(path: &Path, summary: &UninstallSummary) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let mut text = format!(
-        "kanso-lab uninstall log (unix={ts}, dry_run={})\n",
-        summary.dry_run
-    );
-    for line in &summary.actions {
+    let mut text = format!("{tool_name} uninstall log (unix={ts}, dry_run={dry_run})\n");
+    for line in actions {
         text.push_str(&format!("- {line}\n"));
     }
     fs::write(path, text)?;
     Ok(())
 }
 
-fn detect_dependency_removal_plans() -> Vec<DepRemovalPlan> {
-    let has_docker = command_exists("docker");
-    let has_qemu = command_exists("qemu-system-x86_64");
-    let mut plans = Vec::new();
+pub fn detect_qemu_removal_plan() -> Option<DepRemovalPlan> {
+    if !command_exists("qemu-system-x86_64") {
+        return None;
+    }
 
     #[cfg(target_os = "linux")]
     {
         if command_exists("pacman") {
-            if has_docker {
+            return Some(DepRemovalPlan {
+                label: "QEMU + OVMF",
+                command: vec!["sudo", "pacman", "-Rns", "qemu-desktop", "edk2-ovmf"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            });
+        } else if command_exists("apt-get") {
+            return Some(DepRemovalPlan {
+                label: "QEMU + OVMF",
+                command: vec!["sudo", "apt-get", "remove", "qemu-system-x86", "ovmf"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            });
+        } else if command_exists("dnf") {
+            return Some(DepRemovalPlan {
+                label: "QEMU + OVMF",
+                command: vec!["sudo", "dnf", "remove", "qemu-system-x86", "edk2-ovmf"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            });
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if command_exists("brew") {
+            return Some(DepRemovalPlan {
+                label: "QEMU",
+                command: vec!["brew", "uninstall", "qemu"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            });
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if command_exists("winget") {
+            return Some(DepRemovalPlan {
+                label: "QEMU",
+                command: vec!["winget", "uninstall", "SoftwareFreedomConservancy.QEMU"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            });
+        }
+    }
+
+    None
+}
+
+fn detect_dependency_removal_plans() -> Vec<DepRemovalPlan> {
+    let has_docker = command_exists("docker");
+    let mut plans = Vec::new();
+
+    #[cfg(target_os = "linux")]
+    {
+        if has_docker {
+            if command_exists("pacman") {
                 plans.push(DepRemovalPlan {
                     label: "Docker",
                     command: vec!["sudo", "pacman", "-Rns", "docker"]
@@ -295,18 +359,7 @@ fn detect_dependency_removal_plans() -> Vec<DepRemovalPlan> {
                         .map(String::from)
                         .collect(),
                 });
-            }
-            if has_qemu {
-                plans.push(DepRemovalPlan {
-                    label: "QEMU + OVMF",
-                    command: vec!["sudo", "pacman", "-Rns", "qemu-desktop", "edk2-ovmf"]
-                        .into_iter()
-                        .map(String::from)
-                        .collect(),
-                });
-            }
-        } else if command_exists("apt-get") {
-            if has_docker {
+            } else if command_exists("apt-get") {
                 plans.push(DepRemovalPlan {
                     label: "Docker",
                     command: vec!["sudo", "apt-get", "remove", "docker.io"]
@@ -314,30 +367,10 @@ fn detect_dependency_removal_plans() -> Vec<DepRemovalPlan> {
                         .map(String::from)
                         .collect(),
                 });
-            }
-            if has_qemu {
-                plans.push(DepRemovalPlan {
-                    label: "QEMU + OVMF",
-                    command: vec!["sudo", "apt-get", "remove", "qemu-system-x86", "ovmf"]
-                        .into_iter()
-                        .map(String::from)
-                        .collect(),
-                });
-            }
-        } else if command_exists("dnf") {
-            if has_docker {
+            } else if command_exists("dnf") {
                 plans.push(DepRemovalPlan {
                     label: "Docker",
                     command: vec!["sudo", "dnf", "remove", "docker"]
-                        .into_iter()
-                        .map(String::from)
-                        .collect(),
-                });
-            }
-            if has_qemu {
-                plans.push(DepRemovalPlan {
-                    label: "QEMU + OVMF",
-                    command: vec!["sudo", "dnf", "remove", "qemu-system-x86", "edk2-ovmf"]
                         .into_iter()
                         .map(String::from)
                         .collect(),
@@ -348,52 +381,34 @@ fn detect_dependency_removal_plans() -> Vec<DepRemovalPlan> {
 
     #[cfg(target_os = "macos")]
     {
-        if command_exists("brew") {
-            if has_docker {
-                plans.push(DepRemovalPlan {
-                    label: "Docker / Colima",
-                    command: vec!["brew", "uninstall", "docker", "colima"]
-                        .into_iter()
-                        .map(String::from)
-                        .collect(),
-                });
-            }
-            if has_qemu {
-                plans.push(DepRemovalPlan {
-                    label: "QEMU",
-                    command: vec!["brew", "uninstall", "qemu"]
-                        .into_iter()
-                        .map(String::from)
-                        .collect(),
-                });
-            }
+        if has_docker && command_exists("brew") {
+            plans.push(DepRemovalPlan {
+                label: "Docker / Colima",
+                command: vec!["brew", "uninstall", "docker", "colima"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            });
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        if command_exists("winget") {
-            if has_docker {
-                plans.push(DepRemovalPlan {
-                    label: "Docker Desktop",
-                    command: vec!["winget", "uninstall", "Docker.DockerDesktop"]
-                        .into_iter()
-                        .map(String::from)
-                        .collect(),
-                });
-            }
-            if has_qemu {
-                plans.push(DepRemovalPlan {
-                    label: "QEMU",
-                    command: vec!["winget", "uninstall", "SoftwareFreedomConservancy.QEMU"]
-                        .into_iter()
-                        .map(String::from)
-                        .collect(),
-                });
-            }
+        if has_docker && command_exists("winget") {
+            plans.push(DepRemovalPlan {
+                label: "Docker Desktop",
+                command: vec!["winget", "uninstall", "Docker.DockerDesktop"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            });
         }
     }
 
-    let _ = (has_docker, has_qemu);
+    if let Some(qemu_plan) = detect_qemu_removal_plan() {
+        plans.push(qemu_plan);
+    }
+
+    let _ = has_docker;
     plans
 }

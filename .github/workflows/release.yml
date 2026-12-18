@@ -27,19 +27,19 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-            bin: kanso-lab
+            ext: ""
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
-            bin: kanso-lab
+            ext: ""
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
-            bin: kanso-lab
+            ext: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
-            bin: kanso-lab.exe
+            ext: ".exe"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -53,31 +53,37 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
-      - name: Build release binary
+      - name: Build release binaries
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package tarball (Unix)
+      - name: Package tarballs (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
-          tar -C dist -czf "dist/kanso-lab-${{ matrix.target }}.tar.gz" "${{ matrix.bin }}"
-          rm "dist/${{ matrix.bin }}"
+          for name in kanso-lab kanso-try; do
+            bin="${name}${{ matrix.ext }}"
+            cp "target/${{ matrix.target }}/release/${bin}" "dist/${bin}"
+            tar -C dist -czf "dist/${name}-${{ matrix.target }}.tar.gz" "${bin}"
+            rm "dist/${bin}"
+          done
 
-      - name: Package zip (Windows)
+      - name: Package zips (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
-          Compress-Archive -Path "dist/${{ matrix.bin }}" -DestinationPath "dist/kanso-lab-${{ matrix.target }}.zip"
-          Remove-Item "dist/${{ matrix.bin }}"
+          foreach ($name in @("kanso-lab", "kanso-try")) {
+            $bin = "$name${{ matrix.ext }}"
+            Copy-Item "target/${{ matrix.target }}/release/$bin" "dist/$bin"
+            Compress-Archive -Path "dist/$bin" -DestinationPath "dist/$name-${{ matrix.target }}.zip"
+            Remove-Item "dist/$bin"
+          }
 
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
-          path: dist/kanso-lab-${{ matrix.target }}.${{ matrix.archive }}
+          path: dist/*.${{ matrix.archive }}
 
   publish:
     name: Publish GitHub Release
@@ -92,7 +98,7 @@ jobs:
 
       - name: Generate SHA256SUMS
         working-directory: artifacts
-        run: sha256sum kanso-lab-* > SHA256SUMS
+        run: sha256sum kanso-lab-* kanso-try-* > SHA256SUMS
 
       - name: Create GitHub Release
         env:
