@@ -2,7 +2,7 @@
 
 Tools to try [Kanso OS](https://github.com/zennbuilds/kanso-os) effortlessly or test changes in isolated environments:
 
-- **Try Kanso OS (`kanso-try`)** — Friendly, zero-jargon launcher for anyone who wants to boot Kanso OS live or install it into a persistent virtual machine on Linux, Windows, or macOS (automatic ISO download + SHA-256 verification, seamless mouse with no `Ctrl+Alt+G` trap, crisp resolution, audio, and a transparent uninstaller).
+- **Try Kanso OS (`kanso-try`)** — Friendly, zero-jargon launcher for anyone who wants to boot Kanso OS live or install it into a persistent virtual machine on Linux, Windows, or macOS (automatic ISO download + SHA-256 verification, crisp resolution, audio, and a transparent uninstaller).
 - **Sandbox (`kanso-lab sandbox`)** — Headless Wayland (`wlroots`/`sway` + `pixman`) + GTK4 + `gtk4-layer-shell` containers (~250 MB RAM, starts in ~1 second). Run multiple isolated sandboxes in parallel on **Linux, Windows, and macOS (including Apple Silicon M-series)** with Docker — no GPU or hypervisor required.
 - **VM (`kanso-lab vm`)** — Full hardware-accelerated QEMU virtual machines booted from the official Kanso OS ISO with real Hyprland, systemd, instant copy-on-write overlays, loopback TCP QMP control, portable `tar`/`ssh` sync, and RAM-aware concurrency limits. Hardware-accelerated on **Linux (KVM)**, **Windows (WHPX)**, and **Intel macOS (HVF)**. Use for Hyprland compositor behavior, installer, greeter, systemd, and Polkit/root-helper changes.
 
@@ -37,7 +37,7 @@ KANSO_TRY_FROM_SOURCE=1 ./try.sh
 What `kanso-try` gives you out of the box:
 - **Try Live** — Boot straight into the live Kanso OS desktop using zero permanent disk space.
 - **Install & Keep** — Create a thin-provisioned persistent VM (default `25 GB`, only uses real space as files are written) and relaunch it anytime just by running `kanso-try`.
-- **Smooth desktop defaults** — Hardware acceleration (`kvm` on Linux, `whpx` on Windows, `hvf` on Intel macOS), seamless absolute mouse pointer (no `Ctrl+Alt+G` trap), crisp `1440x900` (or custom) Intel-safe `virtio-vga` + SDL display, and working audio.
+- **Smooth desktop defaults** — Hardware acceleration (`kvm` on Linux, `whpx` on Windows, `hvf` on Intel macOS), crisp `1440x900` (or custom) display, and working audio.
 - **Guided dependency checks** — If QEMU or UEFI firmware is missing, prints the exact one-line install command (`pacman`, `apt`, `dnf`, `winget`, `brew`) and offers to run it after explicit confirmation.
 
 Common commands:
