@@ -41,10 +41,10 @@ Use `kanso-lab sandbox` to visually verify Kanso OS GTK4 apps, Settings, Store, 
             out.push_str(
                 "---\n\
 name: kanso-lab\n\
-description: Test Kanso OS in disposable KVM virtual machines built from the official ISO using kanso-lab.\n\
+description: Test Kanso OS in disposable hardware-accelerated virtual machines (Linux KVM, Windows WHPX, Intel macOS HVF) built from the official ISO using kanso-lab.\n\
 ---\n\n\
 # Kanso Lab\n\n\
-Use `kanso-lab vm` to test full-system Kanso OS behavior in disposable copy-on-write KVM virtual machines: live ISO boot, installer, Hyprland compositor behavior, greeter/login, systemd units, and Polkit root helpers.\n\n",
+Use `kanso-lab vm` to test full-system Kanso OS behavior in disposable copy-on-write virtual machines (Linux KVM, Windows WHPX, or Intel macOS HVF): live ISO boot, installer, Hyprland compositor behavior, greeter/login, systemd units, and Polkit root helpers.\n\n",
             );
             out.push_str(VM_SKILL_SECTION);
         }
@@ -52,13 +52,13 @@ Use `kanso-lab vm` to test full-system Kanso OS behavior in disposable copy-on-w
             out.push_str(
                 "---\n\
 name: kanso-lab\n\
-description: Visually test and interact with Kanso OS GTK4 UI, themes, settings, and full KVM virtual machines using kanso-lab.\n\
+description: Visually test and interact with Kanso OS GTK4 UI, themes, settings, and full hardware-accelerated virtual machines using kanso-lab.\n\
 ---\n\n\
 # Kanso Lab\n\n\
-Use `kanso-lab` to visually verify Kanso OS changes in an isolated headless Wayland sandbox (fast, parallel, works without GPU or KVM) or in a full KVM virtual machine built from the official Kanso OS ISO (Linux KVM).\n\n\
+Use `kanso-lab` to visually verify Kanso OS changes in an isolated headless Wayland sandbox (fast, parallel, works on Linux, Windows, and macOS including Apple Silicon without GPU or KVM) or in a full virtual machine built from the official Kanso OS ISO (hardware-accelerated on Linux KVM, Windows WHPX, and Intel macOS HVF).\n\n\
 ## Choose the right target\n\n\
 - **Sandbox (`kanso-lab sandbox ...`)** — Default for GTK4 apps, Kanso Settings, Store, Welcome, Clipboard, Theme Picker, Wallpaper Picker, `gtk4-layer-shell` UI, and theme rendering. Uses ~250 MB RAM and starts in ~1 second; parallel agents can each run their own named sandbox.\n\
-- **VM (`kanso-lab vm ...`)** — Use when testing full-system or Hyprland-specific behavior: live ISO boot, installer, Hyprland animations/IPC/rules, greeter/login, systemd units, or Polkit root helpers.\n\n",
+- **VM (`kanso-lab vm ...`)** — Use when testing full-system or Hyprland-specific behavior: live ISO boot, installer, Hyprland animations/IPC/rules, greeter/login, systemd units, or Polkit root helpers. On Apple Silicon macOS, use `sandbox` (x86_64 VMs cannot use HVF acceleration).\n\n",
             );
             out.push_str(SANDBOX_SKILL_SECTION);
             out.push('\n');
@@ -104,7 +104,7 @@ const SANDBOX_SKILL_SECTION: &str = "\
 ";
 
 const VM_SKILL_SECTION: &str = "\
-## KVM VM workflow
+## VM workflow
 
 1. Claim an isolated disposable VM (instant CoW overlay from the official ISO golden image):
    ```bash
@@ -176,7 +176,7 @@ pub fn run(paths: &LabPaths, args: &SetupArgs, json: bool) -> Result<()> {
                 false
             } else {
                 prompt_yes_no(
-                    "KVM VM is now disabled. Release active VM leases and delete cached VM images?",
+                    "VM is now disabled. Release active VM leases and delete cached VM images?",
                     true,
                 )?
             };
@@ -224,11 +224,21 @@ pub fn run(paths: &LabPaths, args: &SetupArgs, json: bool) -> Result<()> {
         fs::create_dir_all(paths.vm_instances_dir())?;
         if !json {
             let report = collect_report(paths);
-            if !report.kvm_available || !report.qemu_installed {
-                println!("Note: KVM/QEMU is not fully available yet on this machine.");
-                println!("  Install QEMU + OVMF on Linux and verify with: kanso-lab doctor");
+            if !report.hypervisor_available || !report.qemu_installed {
+                println!("Note: Hardware-accelerated VM support (KVM/WHPX/HVF + QEMU) is not fully available yet on this machine.");
+                if cfg!(target_os = "windows") {
+                    println!("  Enable \"Windows Hypervisor Platform\" and install QEMU (`winget install SoftwareFreedomConservancy.QEMU`), then verify with: kanso-lab doctor");
+                } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                    println!("  Apple Silicon macOS cannot hardware-accelerate x86_64 VMs; use `kanso-lab sandbox` instead.");
+                } else if cfg!(target_os = "macos") {
+                    println!(
+                        "  Install QEMU (`brew install qemu`) and verify with: kanso-lab doctor"
+                    );
+                } else {
+                    println!("  Install QEMU + OVMF on Linux and verify with: kanso-lab doctor");
+                }
             } else if !report.golden_vm_ready {
-                println!("Next step for KVM VMs: initialize a golden base image from an official Kanso OS ISO:");
+                println!("Next step for VMs: initialize a golden base image from an official Kanso OS ISO:");
                 println!("  kanso-lab vm init --iso /path/to/kanso-os-<version>-x86_64.iso");
             }
         }
@@ -259,7 +269,7 @@ pub fn run(paths: &LabPaths, args: &SetupArgs, json: bool) -> Result<()> {
         }
     );
     println!(
-        "  VM (official-ISO KVM):       {}",
+        "  VM (official-ISO):           {}",
         if vm_enabled { "enabled" } else { "disabled" }
     );
     println!(
@@ -363,7 +373,7 @@ fn resolve_selection(args: &SetupArgs, previous: Option<&LabConfig>) -> Result<(
     if let Some(prev) = previous {
         let current = match (prev.sandbox_enabled, prev.vm_enabled) {
             (true, false) => "Sandbox only",
-            (false, true) => "KVM VM only",
+            (false, true) => "VM only",
             (true, true) => "Both Sandbox + VM",
             (false, false) => "none",
         };
@@ -371,8 +381,8 @@ fn resolve_selection(args: &SetupArgs, previous: Option<&LabConfig>) -> Result<(
     }
     println!("Choose which testing environments to enable (at least one is required):");
     println!("  [1] Sandbox only      — Lightweight headless Wayland + GTK4 containers (~250 MB RAM, Linux/macOS/Windows)");
-    println!("  [2] KVM VM only       — Full virtual machines from the official Kanso OS ISO (Linux KVM)");
-    println!("  [3] Both Sandbox + VM — Fast UI sandboxes plus full-system KVM VMs");
+    println!("  [2] VM only           — Full virtual machines from the official Kanso OS ISO (Linux KVM / Windows WHPX / Intel macOS HVF)");
+    println!("  [3] Both Sandbox + VM — Fast UI sandboxes plus full-system VMs");
     println!();
 
     loop {

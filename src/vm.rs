@@ -1,20 +1,141 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use crate::cli::{MouseButton, VmCommand};
-use crate::doctor::find_ovmf_pair;
+use crate::doctor::{detect_hypervisor, find_ovmf_pair, find_qemu_tool};
 use crate::grid::overlay_grid_png;
 use crate::paths::{default_capture_path, resolve_repo_root, validate_name, LabPaths, VmLease};
 use crate::util::{
     combo_to_wtype_args, command_exists, host_ram_mb, pick_free_port, pid_alive, print_json,
     recommended_max_vms, run_capture, run_checked, shell_quote,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmAccel {
+    Kvm,
+    Whpx,
+    Hvf,
+    Tcg,
+}
+
+struct VmRuntime {
+    qemu_bin: PathBuf,
+    qemu_img_bin: PathBuf,
+    ovmf_code: PathBuf,
+    ovmf_vars: PathBuf,
+    accel: VmAccel,
+}
+
+fn select_vm_accel(
+    os: &str,
+    arch: &str,
+    hypervisor_available: bool,
+    allow_tcg: bool,
+) -> Result<VmAccel> {
+    match (os, arch) {
+        ("linux", "x86_64") => {
+            if hypervisor_available {
+                Ok(VmAccel::Kvm)
+            } else if allow_tcg {
+                Ok(VmAccel::Tcg)
+            } else {
+                bail!("/dev/kvm not found. Enable virtualization in BIOS or load kvm_intel/kvm_amd (or pass --allow-tcg for slow software emulation).")
+            }
+        }
+        ("windows", "x86_64") => {
+            if hypervisor_available {
+                Ok(VmAccel::Whpx)
+            } else if allow_tcg {
+                Ok(VmAccel::Tcg)
+            } else {
+                bail!("Windows Hypervisor Platform (WHPX) is not available. Enable the \"Windows Hypervisor Platform\" optional feature and restart (or pass --allow-tcg for slow software emulation).")
+            }
+        }
+        ("macos", "x86_64") => {
+            if hypervisor_available {
+                Ok(VmAccel::Hvf)
+            } else if allow_tcg {
+                Ok(VmAccel::Tcg)
+            } else {
+                bail!("macOS Hypervisor.framework (HVF) is not available. Use `kanso-lab sandbox` instead (or pass --allow-tcg for slow software emulation).")
+            }
+        }
+        ("macos", "aarch64") => {
+            if allow_tcg {
+                Ok(VmAccel::Tcg)
+            } else {
+                bail!("x86_64 VMs cannot use HVF hardware acceleration on Apple Silicon macOS. Use `kanso-lab sandbox` instead (or pass --allow-tcg for slow software emulation).")
+            }
+        }
+        _ => {
+            if allow_tcg {
+                Ok(VmAccel::Tcg)
+            } else {
+                bail!(
+                    "Hardware-accelerated x86_64 VMs are not supported on {os}/{arch}. Use `kanso-lab sandbox` instead (or pass --allow-tcg for slow software emulation)."
+                )
+            }
+        }
+    }
+}
+
+fn qemu_accel_args(accel: VmAccel) -> &'static [&'static str] {
+    match accel {
+        VmAccel::Kvm => &["-enable-kvm", "-machine", "q35,accel=kvm", "-cpu", "host"],
+        VmAccel::Whpx => &["-machine", "q35,accel=whpx", "-cpu", "max,l3-cache=off"],
+        VmAccel::Hvf => &["-machine", "q35,accel=hvf", "-cpu", "host"],
+        VmAccel::Tcg => &["-machine", "q35,accel=tcg", "-cpu", "max"],
+    }
+}
+
+fn strip_windows_verbatim(raw: &str, is_windows: bool) -> String {
+    if is_windows {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+fn format_qemu_drive_path(raw: &str, is_windows: bool) -> String {
+    let clean = strip_windows_verbatim(raw, is_windows);
+    let normalized = if is_windows {
+        clean.replace('\\', "/")
+    } else {
+        clean
+    };
+    normalized.replace(',', ",,")
+}
+
+fn qemu_drive_path(path: &Path) -> String {
+    format_qemu_drive_path(&path.display().to_string(), cfg!(windows))
+}
+
+fn tool_path_arg(path: &Path) -> String {
+    strip_windows_verbatim(&path.display().to_string(), cfg!(windows))
+}
+
+fn tar_sync_args(repo_root: &Path) -> Vec<String> {
+    vec![
+        "--exclude=.git".into(),
+        "--exclude=target".into(),
+        "-cf".into(),
+        "-".into(),
+        "-C".into(),
+        tool_path_arg(repo_root),
+        ".".into(),
+    ]
+}
 
 #[derive(Debug, Serialize)]
 struct VmListOutput {
@@ -38,7 +159,10 @@ pub fn run(paths: &LabPaths, action: &VmCommand, json: bool) -> Result<()> {
             cpus,
             gui,
             force,
-        } => init_golden(paths, iso, *disk_gb, *ram_mb, *cpus, *gui, *force, json),
+            allow_tcg,
+        } => init_golden(
+            paths, iso, *disk_gb, *ram_mb, *cpus, *gui, *force, *allow_tcg, json,
+        ),
         VmCommand::Claim {
             name,
             ram_mb,
@@ -46,6 +170,7 @@ pub fn run(paths: &LabPaths, action: &VmCommand, json: bool) -> Result<()> {
             iso,
             ssh_user,
             force,
+            allow_tcg,
         } => claim(
             paths,
             name,
@@ -54,6 +179,7 @@ pub fn run(paths: &LabPaths, action: &VmCommand, json: bool) -> Result<()> {
             iso.as_deref(),
             ssh_user,
             *force,
+            *allow_tcg,
             json,
         ),
         VmCommand::Sync { name, repo } => sync_vm(paths, name, repo.as_deref(), json),
@@ -76,22 +202,41 @@ pub fn run(paths: &LabPaths, action: &VmCommand, json: bool) -> Result<()> {
     }
 }
 
-fn ensure_kvm_ready() -> Result<(PathBuf, PathBuf)> {
-    if !cfg!(target_os = "linux") {
-        bail!(
-            "KVM VMs require Linux with /dev/kvm. On {} use `kanso-lab sandbox` instead.",
-            std::env::consts::OS
-        );
-    }
-    if !Path::new("/dev/kvm").exists() {
-        bail!("/dev/kvm not found. Enable virtualization in BIOS or load kvm_intel/kvm_amd.");
-    }
-    if !command_exists("qemu-system-x86_64") || !command_exists("qemu-img") {
-        bail!("QEMU (`qemu-system-x86_64` and `qemu-img`) is required. Install qemu-full or qemu-desktop.");
-    }
-    find_ovmf_pair().context(
-        "OVMF UEFI firmware not found (install `edk2-ovmf` on Arch or `ovmf` on Debian/Ubuntu/Fedora)",
-    )
+fn ensure_vm_ready(allow_tcg: bool) -> Result<VmRuntime> {
+    let (_, hypervisor_available) = detect_hypervisor();
+    let accel = select_vm_accel(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        hypervisor_available,
+        allow_tcg,
+    )?;
+    let qemu_install_hint = if cfg!(target_os = "windows") {
+        "Install QEMU with `winget install SoftwareFreedomConservancy.QEMU`."
+    } else if cfg!(target_os = "macos") {
+        "Install QEMU with `brew install qemu`."
+    } else {
+        "Install `qemu-full` or `qemu-desktop`."
+    };
+    let qemu_bin = find_qemu_tool("qemu-system-x86_64")
+        .with_context(|| format!("QEMU (`qemu-system-x86_64`) is required. {qemu_install_hint}"))?;
+    let qemu_img_bin = find_qemu_tool("qemu-img")
+        .with_context(|| format!("QEMU (`qemu-img`) is required. {qemu_install_hint}"))?;
+    let ovmf_hint = if cfg!(target_os = "windows") {
+        "OVMF UEFI firmware not found (expected `edk2-x86_64-code.fd` under `C:\\Program Files\\qemu\\share\\`)"
+    } else if cfg!(target_os = "macos") {
+        "OVMF UEFI firmware not found (install `qemu` via Homebrew)"
+    } else {
+        "OVMF UEFI firmware not found (install `edk2-ovmf` on Arch or `ovmf` on Debian/Ubuntu/Fedora)"
+    };
+    let (ovmf_code, ovmf_vars) = find_ovmf_pair().context(ovmf_hint)?;
+
+    Ok(VmRuntime {
+        qemu_bin,
+        qemu_img_bin,
+        ovmf_code,
+        ovmf_vars,
+        accel,
+    })
 }
 
 fn ensure_ssh_key(paths: &LabPaths) -> Result<PathBuf> {
@@ -127,11 +272,13 @@ fn init_golden(
     cpus: u32,
     gui: bool,
     force: bool,
+    allow_tcg: bool,
     json: bool,
 ) -> Result<()> {
-    let (ovmf_code, ovmf_vars_src) = ensure_kvm_ready()?;
+    let rt = ensure_vm_ready(allow_tcg)?;
     let iso_abs =
         fs::canonicalize(iso).with_context(|| format!("ISO file not found: {}", iso.display()))?;
+    let iso_arg = tool_path_arg(&iso_abs);
 
     fs::create_dir_all(paths.vm_golden_dir())?;
     let disk = paths.vm_golden_disk();
@@ -146,17 +293,18 @@ fn init_golden(
     let _ = fs::remove_file(&disk);
     let _ = fs::remove_file(&vars);
 
+    let qemu_img = rt.qemu_img_bin.to_string_lossy().into_owned();
     run_checked(
-        "qemu-img",
+        &qemu_img,
         &[
             "create",
             "-f",
             "qcow2",
-            &disk.display().to_string(),
+            &tool_path_arg(&disk),
             &format!("{disk_gb}G"),
         ],
     )?;
-    fs::copy(&ovmf_vars_src, &vars)?;
+    fs::copy(&rt.ovmf_vars, &vars)?;
     let _ = ensure_ssh_key(paths);
 
     let ssh_port = pick_free_port()?;
@@ -164,8 +312,11 @@ fn init_golden(
     let vnc_display = vnc_port.saturating_sub(5900);
 
     if !json {
+        if rt.accel == VmAccel::Tcg {
+            println!("Warning: running with software TCG emulation (very slow). Consider `kanso-lab sandbox` for UI work.");
+        }
         println!("Booting official Kanso OS ISO to initialize golden base image...");
-        println!("  ISO:  {}", iso_abs.display());
+        println!("  ISO:  {iso_arg}");
         println!("  Disk: {} ({disk_gb} GiB)", disk.display());
         if !gui {
             println!(
@@ -176,13 +327,9 @@ fn init_golden(
         println!("Complete installation and power off the VM to finalize the golden image.");
     }
 
-    let mut cmd = Command::new("qemu-system-x86_64");
+    let mut cmd = Command::new(&rt.qemu_bin);
+    cmd.args(qemu_accel_args(rt.accel));
     cmd.args([
-        "-enable-kvm",
-        "-machine",
-        "q35,accel=kvm",
-        "-cpu",
-        "host",
         "-smp",
         &cpus.to_string(),
         "-m",
@@ -192,17 +339,17 @@ fn init_golden(
         "-drive",
         &format!(
             "if=pflash,format=raw,readonly=on,file={}",
-            ovmf_code.display()
+            qemu_drive_path(&rt.ovmf_code)
         ),
         "-drive",
-        &format!("if=pflash,format=raw,file={}", vars.display()),
+        &format!("if=pflash,format=raw,file={}", qemu_drive_path(&vars)),
         "-drive",
         &format!(
             "file={},if=virtio,format=qcow2,discard=unmap",
-            disk.display()
+            qemu_drive_path(&disk)
         ),
         "-cdrom",
-        &iso_abs.display().to_string(),
+        &iso_arg,
         // Always use safe virtio-vga (never virtio-vga-gl + gtk,gl=on) to avoid Intel i915 hangs.
         "-device",
         "virtio-vga",
@@ -279,9 +426,10 @@ fn claim(
     iso: Option<&Path>,
     ssh_user: &str,
     force: bool,
+    allow_tcg: bool,
     json: bool,
 ) -> Result<()> {
-    let (ovmf_code, ovmf_vars_src) = ensure_kvm_ready()?;
+    let rt = ensure_vm_ready(allow_tcg)?;
     let clean = validate_name(name)?;
 
     fs::create_dir_all(paths.vm_leases_dir())?;
@@ -337,7 +485,6 @@ fn claim(
 
     let overlay_disk = inst_dir.join("overlay.qcow2");
     let ovmf_vars = inst_dir.join("OVMF_VARS.fd");
-    let qmp_socket = inst_dir.join("qmp.sock");
     let iso_abs = match iso {
         Some(p) => Some(
             fs::canonicalize(p).with_context(|| format!("ISO file not found: {}", p.display()))?,
@@ -345,18 +492,19 @@ fn claim(
         None => None,
     };
 
+    let qemu_img = rt.qemu_img_bin.to_string_lossy().into_owned();
     if iso_abs.is_some() {
         run_checked(
-            "qemu-img",
+            &qemu_img,
             &[
                 "create",
                 "-f",
                 "qcow2",
-                &overlay_disk.display().to_string(),
+                &tool_path_arg(&overlay_disk),
                 "20G",
             ],
         )?;
-        fs::copy(&ovmf_vars_src, &ovmf_vars)?;
+        fs::copy(&rt.ovmf_vars, &ovmf_vars)?;
     } else {
         let golden_disk = paths.vm_golden_disk();
         let golden_vars = paths.vm_golden_ovmf_vars();
@@ -368,16 +516,16 @@ fn claim(
             );
         }
         run_checked(
-            "qemu-img",
+            &qemu_img,
             &[
                 "create",
                 "-f",
                 "qcow2",
                 "-b",
-                &golden_disk.display().to_string(),
+                &tool_path_arg(&golden_disk),
                 "-F",
                 "qcow2",
-                &overlay_disk.display().to_string(),
+                &tool_path_arg(&overlay_disk),
             ],
         )?;
         fs::copy(&golden_vars, &ovmf_vars)?;
@@ -386,14 +534,11 @@ fn claim(
     let ssh_port = pick_free_port()?;
     let vnc_port = pick_free_port()?.max(5900);
     let vnc_display = vnc_port.saturating_sub(5900);
+    let qmp_port = pick_free_port()?;
 
-    let mut cmd = Command::new("qemu-system-x86_64");
+    let mut cmd = Command::new(&rt.qemu_bin);
+    cmd.args(qemu_accel_args(rt.accel));
     cmd.args([
-        "-enable-kvm",
-        "-machine",
-        "q35,accel=kvm",
-        "-cpu",
-        "host",
         "-smp",
         &cpus.to_string(),
         "-m",
@@ -401,14 +546,14 @@ fn claim(
         "-drive",
         &format!(
             "if=pflash,format=raw,readonly=on,file={}",
-            ovmf_code.display()
+            qemu_drive_path(&rt.ovmf_code)
         ),
         "-drive",
-        &format!("if=pflash,format=raw,file={}", ovmf_vars.display()),
+        &format!("if=pflash,format=raw,file={}", qemu_drive_path(&ovmf_vars)),
         "-drive",
         &format!(
             "file={},if=virtio,format=qcow2,discard=unmap",
-            overlay_disk.display()
+            qemu_drive_path(&overlay_disk)
         ),
         "-device",
         "virtio-vga",
@@ -419,7 +564,7 @@ fn claim(
         "-vnc",
         &format!("127.0.0.1:{vnc_display}"),
         "-qmp",
-        &format!("unix:{},server=on,wait=off", qmp_socket.display()),
+        &format!("tcp:127.0.0.1:{qmp_port},server=on,wait=off"),
         "-netdev",
         &format!("user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"),
         "-device",
@@ -427,7 +572,7 @@ fn claim(
     ]);
 
     if let Some(ref iso_p) = iso_abs {
-        cmd.args(["-boot", "order=dc", "-cdrom", &iso_p.display().to_string()]);
+        cmd.args(["-boot", "order=dc", "-cdrom", &tool_path_arg(iso_p)]);
     }
 
     let log_file = fs::File::create(inst_dir.join("qemu.log"))?;
@@ -453,7 +598,7 @@ fn claim(
         ssh_user: ssh_user.to_string(),
         ram_mb,
         cpus,
-        qmp_socket,
+        qmp_port,
         overlay_disk,
         ovmf_vars,
         iso_path: iso_abs,
@@ -465,9 +610,12 @@ fn claim(
     if json {
         print_json(&lease)
     } else {
+        if rt.accel == VmAccel::Tcg {
+            println!("Warning: running with software TCG emulation (very slow). Consider `kanso-lab sandbox` for UI work.");
+        }
         println!(
-            "VM `{}` claimed (PID {}, SSH 127.0.0.1:{}, VNC 127.0.0.1:{})",
-            lease.name, lease.pid, lease.ssh_port, lease.vnc_port
+            "VM `{}` claimed (PID {}, SSH 127.0.0.1:{}, VNC 127.0.0.1:{}, QMP 127.0.0.1:{})",
+            lease.name, lease.pid, lease.ssh_port, lease.vnc_port, lease.qmp_port
         );
         Ok(())
     }
@@ -491,13 +639,18 @@ fn load_active_lease(paths: &LabPaths, name: &str) -> Result<VmLease> {
 }
 
 fn ssh_base_args(paths: &LabPaths, lease: &VmLease) -> Vec<String> {
+    let known_hosts = if cfg!(windows) {
+        "UserKnownHostsFile=NUL"
+    } else {
+        "UserKnownHostsFile=/dev/null"
+    };
     let mut args = vec![
         "-o".into(),
         "BatchMode=yes".into(),
         "-o".into(),
         "StrictHostKeyChecking=no".into(),
         "-o".into(),
-        "UserKnownHostsFile=/dev/null".into(),
+        known_hosts.into(),
         "-o".into(),
         "ConnectTimeout=5".into(),
         "-p".into(),
@@ -506,7 +659,7 @@ fn ssh_base_args(paths: &LabPaths, lease: &VmLease) -> Vec<String> {
     let key = paths.vm_ssh_key();
     if key.is_file() {
         args.push("-i".into());
-        args.push(key.display().to_string());
+        args.push(tool_path_arg(&key));
     }
     args.push(format!("{}@127.0.0.1", lease.ssh_user));
     args
@@ -526,20 +679,91 @@ fn ssh_run(paths: &LabPaths, lease: &VmLease, remote_cmd: &str) -> Result<std::p
     run_capture("ssh", &refs)
 }
 
+fn sync_via_tar_ssh(paths: &LabPaths, lease: &VmLease, repo_root: &Path) -> Result<()> {
+    if !command_exists("tar") {
+        bail!("`tar` is required for `kanso-lab vm sync`");
+    }
+    if !command_exists("ssh") {
+        bail!("`ssh` is required for `kanso-lab vm sync`");
+    }
+
+    let mut tar_child = Command::new("tar")
+        .args(tar_sync_args(repo_root))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn `tar` for vm sync")?;
+    let tar_stdout = tar_child
+        .stdout
+        .take()
+        .context("failed to capture `tar` stdout")?;
+    let mut tar_stderr = tar_child.stderr.take();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut err) = tar_stderr {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let mut ssh_args = ssh_base_args(paths, lease);
+    ssh_args.push(
+        "rm -rf /tmp/kanso-os-sync && mkdir -p /tmp/kanso-os-sync && tar -xf - -C /tmp/kanso-os-sync"
+            .to_string(),
+    );
+    let ssh_child = match Command::new("ssh")
+        .args(&ssh_args)
+        .stdin(Stdio::from(tar_stdout))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = tar_child.kill();
+            let _ = tar_child.wait();
+            let _ = stderr_reader.join();
+            return Err(err).context("failed to spawn `ssh` for vm sync");
+        }
+    };
+
+    let ssh_out = ssh_child
+        .wait_with_output()
+        .context("failed to wait for `ssh` during vm sync")?;
+    let tar_status = tar_child
+        .wait()
+        .context("failed to wait for `tar` during vm sync")?;
+    let tar_err = stderr_reader.join().unwrap_or_default();
+
+    if !tar_status.success() {
+        bail!(
+            "`tar` failed during vm sync: {}",
+            String::from_utf8_lossy(&tar_err).trim()
+        );
+    }
+    if !ssh_out.status.success() {
+        bail!(
+            "`ssh` failed while unpacking synced files: {}",
+            String::from_utf8_lossy(&ssh_out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 fn sync_vm(paths: &LabPaths, name: &str, repo: Option<&Path>, json: bool) -> Result<()> {
     let lease = load_active_lease(paths, name)?;
     let repo_root = resolve_repo_root(repo)?;
-    let dest = format!("{}@127.0.0.1:/tmp/kanso-os-sync/", lease.ssh_user);
-    let mut ssh_cmd = format!(
-        "ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p {}",
-        lease.ssh_port
-    );
-    let key = paths.vm_ssh_key();
-    if key.is_file() {
-        ssh_cmd.push_str(&format!(" -i {}", shell_quote(&key.display().to_string())));
-    }
 
-    if command_exists("rsync") {
+    if cfg!(unix) && command_exists("rsync") {
+        let dest = format!("{}@127.0.0.1:/tmp/kanso-os-sync/", lease.ssh_user);
+        let mut ssh_cmd = format!(
+            "ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p {}",
+            lease.ssh_port
+        );
+        let key = paths.vm_ssh_key();
+        if key.is_file() {
+            ssh_cmd.push_str(&format!(" -i {}", shell_quote(&key.display().to_string())));
+        }
         run_checked(
             "rsync",
             &[
@@ -554,7 +778,7 @@ fn sync_vm(paths: &LabPaths, name: &str, repo: Option<&Path>, json: bool) -> Res
             ],
         )?;
     } else {
-        bail!("`rsync` is required for `kanso-lab vm sync`");
+        sync_via_tar_ssh(paths, &lease, &repo_root)?;
     }
 
     let install_cmd = "sudo cp -a /tmp/kanso-os-sync/scripts/. /usr/lib/kanso/scripts/ && \
@@ -686,18 +910,13 @@ fn screenshot_vm(
     let png_bytes = if out.status.success() && !out.stdout.is_empty() {
         out.stdout
     } else {
-        #[cfg(unix)]
-        {
-            qmp_screendump_png(&lease.qmp_socket)?
-        }
-        #[cfg(not(unix))]
-        {
-            bail!(
-                "grim failed inside VM `{}`: {}",
+        qmp_screendump_png(paths, &lease).with_context(|| {
+            format!(
+                "grim failed inside VM `{}` ({})",
                 lease.name,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+        })?
     };
 
     let final_bytes = if grid {
@@ -720,40 +939,56 @@ fn screenshot_vm(
     }
 }
 
-#[cfg(unix)]
-fn qmp_send_command(socket: &Path, command_json: &str) -> Result<String> {
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket)
-        .with_context(|| format!("failed to connect to QMP socket {}", socket.display()))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    reader.read_line(&mut line)?; // QMP greeting
-    stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n")?;
-    line.clear();
-    reader.read_line(&mut line)?;
-    stream.write_all(format!("{command_json}\n").as_bytes())?;
-    line.clear();
-    reader.read_line(&mut line)?;
-    Ok(line)
+fn read_qmp_reply(reader: &mut BufReader<TcpStream>, line: &mut String) -> Result<String> {
+    for _ in 0..32 {
+        line.clear();
+        let n = reader.read_line(line)?;
+        if n == 0 {
+            bail!("QMP connection closed unexpectedly");
+        }
+        if !line.contains("\"event\"") {
+            return Ok(line.clone());
+        }
+    }
+    bail!("QMP returned too many asynchronous events without a command reply")
 }
 
-#[cfg(unix)]
-fn qmp_screendump_png(socket: &Path) -> Result<Vec<u8>> {
-    let tmp_ppm = socket.with_extension("ppm");
+fn qmp_send_command(qmp_port: u16, command_json: &str) -> Result<String> {
+    if qmp_port == 0 {
+        bail!("invalid QMP port 0");
+    }
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, qmp_port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .with_context(|| format!("failed to connect to QMP at {addr}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    let _ = reader.read_line(&mut line)?; // QMP greeting
+    stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n")?;
+    let _ = read_qmp_reply(&mut reader, &mut line)?;
+    stream.write_all(format!("{command_json}\n").as_bytes())?;
+    read_qmp_reply(&mut reader, &mut line)
+}
+
+fn qmp_screendump_png(paths: &LabPaths, lease: &VmLease) -> Result<Vec<u8>> {
+    let inst_dir = paths.vm_instances_dir().join(&lease.name);
+    fs::create_dir_all(&inst_dir)?;
+    let tmp_ppm = inst_dir.join("screendump.ppm");
     let cmd = serde_json::json!({
         "execute": "screendump",
-        "arguments": { "filename": tmp_ppm.display().to_string() }
+        "arguments": { "filename": tool_path_arg(&tmp_ppm) }
     })
     .to_string();
-    let _ = qmp_send_command(socket, &cmd)?;
+    let reply = qmp_send_command(lease.qmp_port, &cmd)?;
+    if reply.contains("\"error\"") {
+        bail!("QMP screendump failed: {}", reply.trim());
+    }
     let raw = fs::read(&tmp_ppm).context("QMP screendump did not produce a PPM file")?;
     let _ = fs::remove_file(&tmp_ppm);
     ppm_p6_to_png(&raw)
 }
 
-#[cfg(unix)]
 fn ppm_p6_to_png(ppm: &[u8]) -> Result<Vec<u8>> {
     // Parse binary PPM (P6 <width> <height> <maxval>\n<rgb bytes>)
     let mut pos = 0usize;
@@ -878,21 +1113,30 @@ fn type_vm(paths: &LabPaths, name: &str, text: &str, json: bool) -> Result<()> {
 }
 
 pub fn terminate_lease(paths: &LabPaths, lease: &VmLease) {
+    let _ = qmp_send_command(lease.qmp_port, "{\"execute\":\"quit\"}");
+    if pid_alive(lease.pid) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
     #[cfg(unix)]
     {
-        if lease.qmp_socket.exists() {
-            let _ = qmp_send_command(&lease.qmp_socket, "{\"execute\":\"quit\"}");
-        }
         if pid_alive(lease.pid) {
             let _ = Command::new("kill")
                 .args(["-TERM", &lease.pid.to_string()])
                 .status();
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(300));
             if pid_alive(lease.pid) {
                 let _ = Command::new("kill")
                     .args(["-KILL", &lease.pid.to_string()])
                     .status();
             }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if pid_alive(lease.pid) {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &lease.pid.to_string(), "/T", "/F"])
+                .status();
         }
     }
     let _ = fs::remove_file(paths.vm_leases_dir().join(format!("{}.json", lease.name)));
@@ -957,18 +1201,19 @@ fn list_vms(paths: &LabPaths, json: bool) -> Result<()> {
     }
     for st in leases {
         println!(
-            "  {:<18} {:<8} PID={:<7} SSH=127.0.0.1:{:<5} VNC=127.0.0.1:{}",
+            "  {:<18} {:<8} PID={:<7} SSH=127.0.0.1:{:<5} VNC=127.0.0.1:{:<5} QMP=127.0.0.1:{}",
             st.lease.name,
             if st.running { "running" } else { "stopped" },
             st.lease.pid,
             st.lease.ssh_port,
             st.lease.vnc_port,
+            st.lease.qmp_port,
         );
     }
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -981,5 +1226,106 @@ mod tests {
         let reader = dec.read_info().unwrap();
         assert_eq!(reader.info().width, 2);
         assert_eq!(reader.info().height, 2);
+    }
+
+    #[test]
+    fn selects_hypervisor_backend_and_qemu_args() {
+        let linux = select_vm_accel("linux", "x86_64", true, false).unwrap();
+        assert_eq!(linux, VmAccel::Kvm);
+        assert_eq!(
+            qemu_accel_args(linux),
+            &["-enable-kvm", "-machine", "q35,accel=kvm", "-cpu", "host"]
+        );
+
+        let win = select_vm_accel("windows", "x86_64", true, false).unwrap();
+        assert_eq!(win, VmAccel::Whpx);
+        assert_eq!(
+            qemu_accel_args(win),
+            &["-machine", "q35,accel=whpx", "-cpu", "max,l3-cache=off"]
+        );
+
+        let mac_intel = select_vm_accel("macos", "x86_64", true, false).unwrap();
+        assert_eq!(mac_intel, VmAccel::Hvf);
+        assert_eq!(
+            qemu_accel_args(mac_intel),
+            &["-machine", "q35,accel=hvf", "-cpu", "host"]
+        );
+
+        let arm_mac_err = select_vm_accel("macos", "aarch64", true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(arm_mac_err.contains("Apple Silicon"));
+        assert!(arm_mac_err.contains("kanso-lab sandbox"));
+
+        let arm_mac_tcg = select_vm_accel("macos", "aarch64", false, true).unwrap();
+        assert_eq!(arm_mac_tcg, VmAccel::Tcg);
+        assert_eq!(
+            qemu_accel_args(arm_mac_tcg),
+            &["-machine", "q35,accel=tcg", "-cpu", "max"]
+        );
+
+        let no_whpx = select_vm_accel("windows", "x86_64", false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(no_whpx.contains("WHPX"));
+        assert_eq!(
+            select_vm_accel("windows", "x86_64", false, true).unwrap(),
+            VmAccel::Tcg
+        );
+
+        let no_kvm = select_vm_accel("linux", "x86_64", false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(no_kvm.contains("/dev/kvm"));
+        assert_eq!(
+            select_vm_accel("linux", "x86_64", false, true).unwrap(),
+            VmAccel::Tcg
+        );
+
+        assert!(select_vm_accel("windows", "aarch64", true, false)
+            .unwrap_err()
+            .to_string()
+            .contains("kanso-lab sandbox"));
+        assert!(select_vm_accel("linux", "aarch64", true, false)
+            .unwrap_err()
+            .to_string()
+            .contains("kanso-lab sandbox"));
+    }
+
+    #[test]
+    fn formats_qemu_drive_paths_safely() {
+        assert_eq!(
+            format_qemu_drive_path(r"\\?\C:\Program Files\qemu\share\edk2-x86_64-code.fd", true),
+            "C:/Program Files/qemu/share/edk2-x86_64-code.fd"
+        );
+        assert_eq!(
+            format_qemu_drive_path(r"C:\vms\a,b\overlay.qcow2", true),
+            "C:/vms/a,,b/overlay.qcow2"
+        );
+        assert_eq!(
+            format_qemu_drive_path("/home/dev/a,b/overlay.qcow2", false),
+            "/home/dev/a,,b/overlay.qcow2"
+        );
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\UNC\server\share\kanso.iso", true),
+            r"\\server\share\kanso.iso"
+        );
+    }
+
+    #[test]
+    fn builds_portable_tar_sync_args() {
+        let args = tar_sync_args(Path::new("/tmp/kanso-os"));
+        assert_eq!(
+            args,
+            vec![
+                "--exclude=.git",
+                "--exclude=target",
+                "-cf",
+                "-",
+                "-C",
+                "/tmp/kanso-os",
+                "."
+            ]
+        );
     }
 }
