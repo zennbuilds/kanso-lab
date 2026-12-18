@@ -167,7 +167,33 @@ pub fn find_ovmf_pair() -> Option<(PathBuf, PathBuf)> {
     let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
     let pf_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
     let candidates = ovmf_candidates(std::env::consts::OS, pf.as_deref(), pf_x86.as_deref());
-    find_ovmf_pair_in(&candidates)
+    if let Some(pair) = find_ovmf_pair_in(&candidates) {
+        return Some(pair);
+    }
+
+    // Fallback: locate firmware relative to the installed qemu-system-x86_64 binary
+    // (covers custom Windows/macOS install prefixes such as Scoop, Chocolatey, or Homebrew).
+    if let Some(qemu_path) = find_qemu_tool("qemu-system-x86_64") {
+        if let Some(bin_dir) = qemu_path.parent() {
+            let mut share_dirs = vec![bin_dir.join("share"), bin_dir.join("share").join("qemu")];
+            if let Some(prefix) = bin_dir.parent() {
+                share_dirs.push(prefix.join("share").join("qemu"));
+                share_dirs.push(prefix.join("share"));
+            }
+            for dir in share_dirs {
+                let code = dir.join("edk2-x86_64-code.fd");
+                if code.is_file() {
+                    for vars_name in ["edk2-x86_64-vars.fd", "edk2-i386-vars.fd", "OVMF_VARS.fd"] {
+                        let vars = dir.join(vars_name);
+                        if vars.is_file() {
+                            return Some((code, vars));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]

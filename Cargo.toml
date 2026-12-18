@@ -10,6 +10,10 @@ repository = "https://github.com/zennbuilds/kanso-lab"
 name = "kanso-lab"
 path = "src/main.rs"
 
+[[bin]]
+name = "kanso-try"
+path = "src/bin/kanso-try.rs"
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

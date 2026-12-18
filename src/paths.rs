@@ -51,19 +51,23 @@ pub struct LabPaths {
     pub skill_dir: PathBuf,
 }
 
+pub fn default_bin_dir(home: &Path, app_name: &str) -> PathBuf {
+    if cfg!(windows) {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| home.join("AppData").join("Local"))
+            .join(app_name)
+            .join("bin")
+    } else {
+        home.join(".local").join("bin")
+    }
+}
+
 impl LabPaths {
     pub fn resolve() -> Result<Self> {
         let home = dirs::home_dir().context("could not determine user home directory")?;
         let config_base = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
         let cache_base = dirs::cache_dir().unwrap_or_else(|| home.join(".cache"));
-        let bin_dir = if cfg!(windows) {
-            dirs::data_local_dir()
-                .unwrap_or_else(|| home.join("AppData").join("Local"))
-                .join("kanso-lab")
-                .join("bin")
-        } else {
-            home.join(".local").join("bin")
-        };
+        let bin_dir = default_bin_dir(&home, "kanso-lab");
 
         Ok(Self {
             config_dir: config_base.join("kanso-lab"),

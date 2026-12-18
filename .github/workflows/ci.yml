@@ -48,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Lint shell scripts
-        run: shellcheck init.sh docker/entrypoint.sh
+        run: shellcheck init.sh try.sh docker/entrypoint.sh
 
   sandbox-image:
     name: Headless Wayland Sandbox Smoke Test & Publish

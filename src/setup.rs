@@ -8,7 +8,9 @@ use crate::cli::SetupArgs;
 use crate::doctor::collect_report;
 use crate::paths::{LabConfig, LabPaths, SANDBOX_IMAGE};
 use crate::sandbox;
-use crate::util::{command_exists, print_json, prompt_line, prompt_yes_no, run_capture};
+use crate::util::{
+    command_exists, expand_tilde, print_json, prompt_line, prompt_yes_no, run_capture,
+};
 use crate::vm;
 
 #[derive(Debug, Serialize)]
@@ -333,15 +335,6 @@ fn resolve_skill_dir(
             other => println!("Invalid choice {:?}. Enter 1, 2, or 3.", other),
         }
     }
-}
-
-fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
-    }
-    PathBuf::from(raw)
 }
 
 fn normalize_skill_dir(dir: &Path) -> PathBuf {
