@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-pub const SANDBOX_IMAGE: &str = "ghcr.io/zennbuilds/kanso-lab-sandbox:latest";
+pub const SANDBOX_IMAGE: &str = "ghcr.io/zennbuilds/kanso-lab/sandbox:latest";
 pub const SANDBOX_PREFIX: &str = "kanso-lab-sandbox-";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

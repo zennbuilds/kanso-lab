@@ -29,6 +29,10 @@ RUN wayland-scanner client-header \
 # Runs in parallel on Linux, macOS, Windows, and cloud runners without /dev/kvm or /dev/dri.
 FROM archlinux:base
 
+LABEL org.opencontainers.image.source="https://github.com/zennbuilds/kanso-lab" \
+      org.opencontainers.image.description="Headless Wayland + GTK4 sandbox for Kanso OS" \
+      org.opencontainers.image.licenses="MIT"
+
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 

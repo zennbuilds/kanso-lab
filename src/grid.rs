@@ -71,7 +71,7 @@ fn to_rgba(
     match color_type {
         ColorType::Rgba => rgba.extend_from_slice(&bytes[..pixels * 4]),
         ColorType::Rgb => {
-            for chunk in bytes[..pixels * 3].chunks_exact(3) {
+            for chunk in bytes[..pixels * 3].as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
         }
@@ -81,7 +81,7 @@ fn to_rgba(
             }
         }
         ColorType::GrayscaleAlpha => {
-            for chunk in bytes[..pixels * 2].chunks_exact(2) {
+            for chunk in bytes[..pixels * 2].as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
         }

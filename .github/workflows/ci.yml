@@ -85,4 +85,4 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker push ghcr.io/zennbuilds/kanso-lab-sandbox:latest
+          docker push ghcr.io/zennbuilds/kanso-lab/sandbox:latest
