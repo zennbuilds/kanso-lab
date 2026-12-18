@@ -3,8 +3,17 @@
 Tools to try [Kanso OS](https://github.com/zennbuilds/kanso-os) effortlessly or test changes in isolated environments:
 
 - **Try Kanso OS (`kanso-try`)** — Friendly, zero-jargon launcher for anyone who wants to boot Kanso OS live or install it into a persistent virtual machine on Linux, Windows, or macOS (automatic ISO download + SHA-256 verification, seamless mouse with no `Ctrl+Alt+G` trap, crisp resolution, audio, and a transparent uninstaller).
-- **Sandbox (`kanso-lab sandbox`)** — Headless Wayland (`wlroots`/`sway` + `pixman`) + GTK4 + `gtk4-layer-shell` containers (~250 MB RAM, starts in ~1 second). Run multiple isolated sandboxes in parallel on Linux, macOS, Windows, or cloud instances with Docker — no `/dev/kvm` or GPU required.
-- **VM (`kanso-lab vm`)** — Full KVM virtual machines booted from the official Kanso OS ISO with real Hyprland, systemd, instant copy-on-write overlays, and RAM-aware concurrency limits (Linux KVM). Use for Hyprland compositor behavior, installer, greeter, systemd, and Polkit/root-helper changes.
+- **Sandbox (`kanso-lab sandbox`)** — Headless Wayland (`wlroots`/`sway` + `pixman`) + GTK4 + `gtk4-layer-shell` containers (~250 MB RAM, starts in ~1 second). Run multiple isolated sandboxes in parallel on **Linux, Windows, and macOS (including Apple Silicon M-series)** with Docker — no GPU or hypervisor required.
+- **VM (`kanso-lab vm`)** — Full hardware-accelerated QEMU virtual machines booted from the official Kanso OS ISO with real Hyprland, systemd, instant copy-on-write overlays, loopback TCP QMP control, portable `tar`/`ssh` sync, and RAM-aware concurrency limits. Hardware-accelerated on **Linux (KVM)**, **Windows (WHPX)**, and **Intel macOS (HVF)**. Use for Hyprland compositor behavior, installer, greeter, systemd, and Polkit/root-helper changes.
+
+## Platform Support
+
+| Platform | Sandbox (`kanso-lab sandbox`) | VM (`kanso-lab vm` / `kanso-try`) |
+| --- | --- | --- |
+| **Linux** (`x86_64` / `aarch64`) | Supported (Docker) | Hardware-accelerated on `x86_64` via **KVM** (`/dev/kvm`) |
+| **Windows** (`x86_64`) | Supported (Docker Desktop) | Hardware-accelerated via **WHPX** (Windows Hypervisor Platform) |
+| **macOS — Intel** (`x86_64`) | Supported (Docker / OrbStack / Colima) | Hardware-accelerated via **HVF** (Hypervisor.framework) |
+| **macOS — Apple Silicon** (`aarch64` / M-series) | Supported (Docker / OrbStack / Colima) | No native `x86_64` hardware virtualization (use `sandbox`; `--allow-tcg` / software emulation is slower) |
 
 ## Try Kanso OS in a VM (`kanso-try`)
 
@@ -58,7 +67,7 @@ From a local checkout (requires Rust):
 KANSO_LAB_FROM_SOURCE=1 ./init.sh
 ```
 
-During `kanso-lab setup`, choose **Sandbox**, **KVM VM**, or **Both** (at least one), and choose whether to install the agent skill (`SKILL.md`) globally (`~/.agents/skills/kanso-lab/`), into a custom folder (`--skill-dir <path>`), or skip it. The generated `SKILL.md` includes only the target(s) you enabled so agents don't waste context on unused tools. Re-run `kanso-lab setup` anytime to add, switch, or remove targets and regenerate `SKILL.md`.
+During `kanso-lab setup`, choose **Sandbox**, **VM**, or **Both** (at least one), and choose whether to install the agent skill (`SKILL.md`) globally (`~/.agents/skills/kanso-lab/`), into a custom folder (`--skill-dir <path>`), or skip it. The generated `SKILL.md` includes only the target(s) you enabled so agents don't waste context on unused tools. Re-run `kanso-lab setup` anytime to add, switch, or remove targets and regenerate `SKILL.md`.
 
 Check host readiness anytime:
 ```bash
@@ -92,7 +101,9 @@ kanso-lab sandbox type my-feature "sea glass"
 kanso-lab sandbox stop my-feature
 ```
 
-## KVM VM Usage (Official ISO, Installer, Greeter, Root Helpers)
+## VM Usage (Official ISO, Installer, Greeter, Root Helpers)
+
+Requires QEMU + OVMF UEFI firmware and hardware virtualization (`kvm` on Linux, **Windows Hypervisor Platform** on Windows with `winget install SoftwareFreedomConservancy.QEMU`, or `hvf` on Intel macOS). On Windows and Linux, `kanso-lab vm sync` works natively using `tar` over `ssh` (and uses `rsync` as a fast path on Unix when installed). QMP control and screendump fallback run cross-platform over loopback TCP (`127.0.0.1`).
 
 ```bash
 # One-time: install the official Kanso OS ISO into a golden base image

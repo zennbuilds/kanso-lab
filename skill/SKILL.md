@@ -1,16 +1,16 @@
 ---
 name: kanso-lab
-description: Visually test and interact with Kanso OS GTK4 UI, themes, settings, and full KVM virtual machines using the kanso-lab CLI.
+description: Visually test and interact with Kanso OS GTK4 UI, themes, settings, and full hardware-accelerated virtual machines using the kanso-lab CLI.
 ---
 
 # Kanso Lab
 
-Use `kanso-lab` to visually verify Kanso OS changes in an isolated headless Wayland sandbox (fast, parallel, works on Linux/macOS/Windows/cloud without GPU or KVM) or in a full KVM virtual machine built from the official Kanso OS ISO (Linux KVM only).
+Use `kanso-lab` to visually verify Kanso OS changes in an isolated headless Wayland sandbox (fast, parallel, works on Linux, Windows, and macOS including Apple Silicon M-series without GPU or hypervisor) or in a full virtual machine built from the official Kanso OS ISO (hardware-accelerated on Linux KVM, Windows WHPX, and Intel macOS HVF).
 
 ## Choose the right target
 
 - **Sandbox (`kanso-lab sandbox ...`)** — Default for GTK4 apps, Kanso Settings, Store, Welcome, Clipboard, Theme Picker, Wallpaper Picker, `gtk4-layer-shell` UI, and theme rendering. Uses ~250 MB RAM and starts in ~1 second; multiple parallel agents can each run their own named sandbox (`agent-a`, `agent-b`, etc.).
-- **VM (`kanso-lab vm ...`)** — Use when testing full-system or Hyprland-specific behavior: live ISO boot, installer, Hyprland animations/IPC/rules, greeter/login, systemd units, or Polkit root helpers.
+- **VM (`kanso-lab vm ...`)** — Use when testing full-system or Hyprland-specific behavior: live ISO boot, installer, Hyprland animations/IPC/rules, greeter/login, systemd units, or Polkit root helpers. On Apple Silicon macOS, use `sandbox` (x86_64 VMs cannot use HVF acceleration).
 
 ## Typical Sandbox workflow
 
@@ -45,7 +45,7 @@ Use `kanso-lab` to visually verify Kanso OS changes in an isolated headless Wayl
    kanso-lab sandbox stop my-feature
    ```
 
-## Typical KVM VM workflow
+## Typical VM workflow
 
 1. Claim an isolated disposable VM (instant CoW overlay from the official ISO golden image):
    ```bash
