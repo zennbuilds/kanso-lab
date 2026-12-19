@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private)
+    url: https://github.com/zennbuilds/kanso-lab/security/advisories/new
+    about: Report security issues privately instead of opening a public issue.
+  - name: Kanso OS Issues
+    url: https://github.com/zennbuilds/kanso-os/issues
+    about: Report issues with Kanso OS itself (desktop, shell, themes, ISO, apps).
