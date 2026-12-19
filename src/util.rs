@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{bail, Context, Result};
@@ -60,6 +60,78 @@ pub fn shell_quote(s: &str) -> String {
 pub fn pick_free_port() -> Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).context("failed to bind ephemeral port")?;
     Ok(listener.local_addr()?.port())
+}
+
+/// Bind an available loopback TCP port `>= min_port` (falling back to scanning a bounded range).
+pub fn pick_free_port_at_least(min_port: u16) -> Result<u16> {
+    let end = min_port.saturating_add(100);
+    for port in min_port..=end {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            return Ok(listener.local_addr()?.port());
+        }
+    }
+    bail!("could not find a free loopback TCP port in range {min_port}..={end}")
+}
+
+/// Return available disk space in bytes on the filesystem containing `path` (or its closest existing parent).
+pub fn free_disk_bytes(path: &Path) -> Option<u64> {
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+
+    #[cfg(unix)]
+    {
+        let out = Command::new("df")
+            .args(["-kP", &probe.display().to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let data_line = text.lines().nth(1)?;
+        let cols: Vec<&str> = data_line.split_whitespace().collect();
+        let avail_kb: u64 = cols.get(3)?.parse().ok()?;
+        Some(avail_kb.saturating_mul(1024))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let root = probe.to_string_lossy().to_string();
+        let out = Command::new("powershell")
+            .env("KANSO_DISK_PROBE", root)
+            .args([
+                "-NoProfile",
+                "-Command",
+                "$p = (Resolve-Path -LiteralPath $env:KANSO_DISK_PROBE).Path; $d = (Get-Item -LiteralPath $p).PSDrive; if ($d) { $d.Free }",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Format MiB RAM nicely without truncating non-integer gigabytes (e.g. `2560` -> `"2.5 GB"`).
+pub fn format_ram_label(ram_mb: u32) -> String {
+    if ram_mb.is_multiple_of(1024) {
+        format!("{} GB", ram_mb / 1024)
+    } else if ram_mb >= 1024 {
+        format!("{:.1} GB", f64::from(ram_mb) / 1024.0)
+    } else {
+        format!("{ram_mb} MB")
+    }
 }
 
 /// Detect total host RAM in MiB without heavy platform crates.
@@ -323,5 +395,29 @@ mod tests {
         assert_eq!(recommended_max_vms(8192, 4096), 1);
         assert_eq!(recommended_max_vms(32768, 4096), 7);
         assert!(recommended_max_sandboxes(16384) >= 8);
+    }
+
+    #[test]
+    fn picks_free_port_at_least_threshold_and_formats_ram() {
+        let port = pick_free_port_at_least(5900).unwrap();
+        assert!(port >= 5900);
+        // Occupy a port and confirm pick_free_port_at_least skips it.
+        let occupied = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let next = pick_free_port_at_least(port).unwrap();
+        assert_ne!(next, port);
+        assert!(next > port);
+        drop(occupied);
+
+        assert_eq!(format_ram_label(4096), "4 GB");
+        assert_eq!(format_ram_label(6144), "6 GB");
+        assert_eq!(format_ram_label(2560), "2.5 GB");
+        assert_eq!(format_ram_label(512), "512 MB");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let free = free_disk_bytes(tmp.path());
+        #[cfg(unix)]
+        assert!(free.unwrap() > 0);
+        #[cfg(not(unix))]
+        let _ = free;
     }
 }

@@ -7,9 +7,12 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::cli::UninstallArgs;
+use crate::doctor::find_qemu_tool;
 use crate::paths::{LabPaths, SANDBOX_IMAGE};
 use crate::sandbox;
-use crate::util::{command_exists, print_json, prompt_line, prompt_yes_no, run_capture};
+use crate::util::{
+    command_exists, expand_tilde, print_json, prompt_line, prompt_yes_no, run_capture,
+};
 use crate::vm;
 
 #[derive(Debug, Serialize)]
@@ -225,7 +228,7 @@ pub fn run(paths: &LabPaths, args: &UninstallArgs, json: bool) -> Result<()> {
             let dest = if entered.is_empty() {
                 default_log
             } else {
-                PathBuf::from(entered)
+                expand_tilde(&entered)
             };
             write_audit_log("kanso-lab", &dest, summary.dry_run, &summary.actions)?;
             println!("Saved uninstall log to {}", dest.display());
@@ -282,9 +285,7 @@ pub fn write_audit_log(
 }
 
 pub fn detect_qemu_removal_plan() -> Option<DepRemovalPlan> {
-    if !command_exists("qemu-system-x86_64") {
-        return None;
-    }
+    find_qemu_tool("qemu-system-x86_64")?;
 
     #[cfg(target_os = "linux")]
     {
