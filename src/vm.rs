@@ -13,8 +13,8 @@ use crate::doctor::{detect_hypervisor, find_ovmf_pair, find_qemu_tool};
 use crate::grid::overlay_grid_png;
 use crate::paths::{default_capture_path, resolve_repo_root, validate_name, LabPaths, VmLease};
 use crate::util::{
-    combo_to_wtype_args, command_exists, host_ram_mb, pick_free_port, pid_alive, print_json,
-    recommended_max_vms, run_capture, run_checked, shell_quote,
+    combo_to_wtype_args, command_exists, host_ram_mb, pick_free_port, pick_free_port_at_least,
+    pid_alive, print_json, recommended_max_vms, run_capture, run_checked, shell_quote,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,7 +308,7 @@ fn init_golden(
     let _ = ensure_ssh_key(paths);
 
     let ssh_port = pick_free_port()?;
-    let vnc_port = pick_free_port()?.max(5900);
+    let vnc_port = pick_free_port_at_least(5900)?;
     let vnc_display = vnc_port.saturating_sub(5900);
 
     if !json {
@@ -362,7 +362,20 @@ fn init_golden(
     ]);
 
     if gui {
-        cmd.args(["-display", "sdl"]);
+        cmd.args([
+            "-device",
+            "usb-ehci",
+            "-device",
+            "usb-tablet",
+            "-device",
+            "usb-kbd",
+            "-device",
+            "ich9-intel-hda",
+            "-device",
+            "hda-duplex",
+            "-display",
+            "sdl",
+        ]);
     } else {
         cmd.args([
             "-display",
@@ -532,7 +545,7 @@ fn claim(
     }
 
     let ssh_port = pick_free_port()?;
-    let vnc_port = pick_free_port()?.max(5900);
+    let vnc_port = pick_free_port_at_least(5900)?;
     let vnc_display = vnc_port.saturating_sub(5900);
     let qmp_port = pick_free_port()?;
 

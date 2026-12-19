@@ -47,6 +47,7 @@ pub struct DoctorReport {
     pub ovmf_code: Option<String>,
     pub golden_vm_ready: bool,
     pub skill_installed: bool,
+    pub skill_path: String,
     pub configured_sandbox: Option<bool>,
     pub configured_vm: Option<bool>,
 }
@@ -322,6 +323,7 @@ pub fn collect_report(paths: &LabPaths) -> DoctorReport {
         ovmf_code,
         golden_vm_ready,
         skill_installed,
+        skill_path: effective_skill_dir.join("SKILL.md").display().to_string(),
         configured_sandbox: cfg.as_ref().map(|c| c.sandbox_enabled),
         configured_vm: cfg.as_ref().map(|c| c.vm_enabled),
     }
@@ -345,7 +347,7 @@ pub fn run(paths: &LabPaths, json: bool) -> Result<()> {
     println!(
         "  Agent skill:        {} ({})",
         yes_no(report.skill_installed),
-        paths.skill_dir.join("SKILL.md").display()
+        report.skill_path
     );
     println!();
     println!("Sandbox (headless Wayland + GTK4 container):");

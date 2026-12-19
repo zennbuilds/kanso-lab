@@ -44,13 +44,16 @@ install_from_release() {
 }
 
 install_from_source() {
-  local script_dir
-  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  if [[ -f "${script_dir}/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
-    echo "Building kanso-lab from local checkout..."
-    cargo build --release --manifest-path "${script_dir}/Cargo.toml"
-    install -m 755 "${script_dir}/target/release/kanso-lab" "${BIN_PATH}"
-    return 0
+  local script_path script_dir
+  script_path="${BASH_SOURCE[0]:-}"
+  if [[ -n "${script_path}" ]]; then
+    script_dir="$(cd "$(dirname "${script_path}")" && pwd)"
+    if [[ -f "${script_dir}/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+      echo "Building kanso-lab from local checkout..."
+      cargo build --release --manifest-path "${script_dir}/Cargo.toml"
+      install -m 755 "${script_dir}/target/release/kanso-lab" "${BIN_PATH}"
+      return 0
+    fi
   fi
   if command -v cargo >/dev/null 2>&1; then
     echo "Installing kanso-lab from GitHub source via cargo..."
@@ -76,4 +79,8 @@ case ":${PATH}:" in
   *) echo "Add ${BIN_DIR} to your PATH to invoke \`kanso-lab\` directly." ;;
 esac
 
+# Re-attach stdin to the controlling terminal when invoked via `curl ... | bash`.
+if [[ ! -t 0 ]] && ( : </dev/tty ) 2>/dev/null; then
+  exec "${BIN_PATH}" setup "$@" </dev/tty
+fi
 exec "${BIN_PATH}" setup "$@"
