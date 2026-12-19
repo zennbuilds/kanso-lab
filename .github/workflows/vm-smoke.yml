@@ -1,0 +1,119 @@
+name: VM Smoke Test (Optional)
+
+on:
+  workflow_dispatch:
+    inputs:
+      iso_url:
+        description: "Optional HTTPS URL to a Kanso OS ISO to boot live"
+        required: false
+        default: ""
+      qcow2_url:
+        description: "Optional HTTPS URL to a prebuilt Kanso OS .qcow2 base image"
+        required: false
+        default: ""
+      ram_mb:
+        description: "VM RAM in MiB"
+        required: false
+        default: "4096"
+      cpus:
+        description: "VM vCPU count"
+        required: false
+        default: "2"
+      allow_tcg:
+        description: "Allow slow software TCG fallback if /dev/kvm is absent"
+        type: boolean
+        required: false
+        default: false
+      boot_wait_seconds:
+        description: "Seconds to wait for guest boot before capturing screendump"
+        required: false
+        default: "45"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  vm-smoke:
+    name: KVM Live Compositor Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
+
+      - name: Build kanso-lab
+        run: cargo build --release --locked
+
+      - name: Check host readiness
+        run: |
+          ./target/release/kanso-lab --json doctor
+          if [[ -e /dev/kvm ]]; then
+            echo "kvm=available" >> "$GITHUB_OUTPUT"
+          else
+            echo "kvm=missing" >> "$GITHUB_OUTPUT"
+          fi
+        id: host
+
+      - name: Check virtualization requirement
+        if: steps.host.outputs.kvm != 'available' && !inputs.allow_tcg
+        run: |
+          echo "::notice::/dev/kvm is unavailable on this runner. Re-run on a KVM-capable runner or set allow_tcg=true."
+          exit 0
+
+      - name: Smoke test provided image
+        if: (steps.host.outputs.kvm == 'available' || inputs.allow_tcg) && (inputs.iso_url != '' || inputs.qcow2_url != '')
+        env:
+          ISO_URL: ${{ inputs.iso_url }}
+          QCOW2_URL: ${{ inputs.qcow2_url }}
+          RAM_MB: ${{ inputs.ram_mb }}
+          CPUS: ${{ inputs.cpus }}
+          ALLOW_TCG: ${{ inputs.allow_tcg }}
+          BOOT_WAIT: ${{ inputs.boot_wait_seconds }}
+        run: |
+          TCG_FLAG=""
+          if [[ "${ALLOW_TCG}" == "true" ]]; then
+            TCG_FLAG="--allow-tcg"
+          fi
+          mkdir -p /tmp/kanso-vm-ci
+          if [[ -n "${ISO_URL}" ]]; then
+            curl -fL --retry 3 -o /tmp/kanso-vm-ci/kanso.iso "${ISO_URL}"
+            ./target/release/kanso-lab --json vm claim ci-smoke \
+              --iso /tmp/kanso-vm-ci/kanso.iso \
+              --ram-mb "${RAM_MB}" \
+              --cpus "${CPUS}" \
+              ${TCG_FLAG}
+          else
+            curl -fL --retry 3 -o /tmp/kanso-vm-ci/base.qcow2 "${QCOW2_URL}"
+            GOLDEN_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/kanso-lab/vm/golden"
+            mkdir -p "${GOLDEN_DIR}"
+            mv /tmp/kanso-vm-ci/base.qcow2 "${GOLDEN_DIR}/base.qcow2"
+            cp /usr/share/OVMF/OVMF_VARS_4M.fd "${GOLDEN_DIR}/OVMF_VARS.fd" 2>/dev/null || \
+              cp /usr/share/OVMF/OVMF_VARS.fd "${GOLDEN_DIR}/OVMF_VARS.fd"
+            ./target/release/kanso-lab --json vm claim ci-smoke \
+              --ram-mb "${RAM_MB}" \
+              --cpus "${CPUS}" \
+              ${TCG_FLAG}
+          fi
+          sleep "${BOOT_WAIT}"
+          ./target/release/kanso-lab --json vm screenshot ci-smoke --out /tmp/kanso-vm-ci/boot.png || true
+          ./target/release/kanso-lab --json vm list
+          ./target/release/kanso-lab --json vm release ci-smoke
+
+      - name: Upload VM boot screenshot
+        if: always() && (inputs.iso_url != '' || inputs.qcow2_url != '')
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm-smoke-screenshot
+          path: /tmp/kanso-vm-ci/boot.png
+          if-no-files-found: ignore
