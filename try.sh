@@ -73,11 +73,19 @@ elif ! install_from_release; then
   }
 fi
 
+echo ""
 echo "Installed kanso-try to ${BIN_PATH}"
 case ":${PATH}:" in
-  *":${BIN_DIR}:"*) ;;
-  *) echo "Add ${BIN_DIR} to your PATH to run \`kanso-try\` directly anytime." ;;
+  *":${BIN_DIR}:"*)
+    echo "Next time you want to open your Kanso OS VM (or try live again),"
+    echo "just open a terminal and run: kanso-try"
+    ;;
+  *)
+    echo "Add ${BIN_DIR} to your PATH so you can run \`kanso-try\` from any terminal."
+    echo "Until then, you can relaunch anytime with: ${BIN_PATH}"
+    ;;
 esac
+echo ""
 
 # Re-attach stdin to the controlling terminal when invoked via `curl ... | bash`.
 if [[ ! -t 0 ]] && ( : </dev/tty ) 2>/dev/null; then

@@ -82,6 +82,9 @@ pub struct StartArgs {
     /// Screen resolution as WIDTHxHEIGHT (default: 1440x900)
     #[arg(long)]
     pub resolution: Option<String>,
+    /// Start the VM window in fullscreen mode
+    #[arg(long)]
+    pub fullscreen: bool,
     /// Show the launch plan and QEMU command without starting the VM
     #[arg(long)]
     pub dry_run: bool,
@@ -237,6 +240,8 @@ pub struct QemuLaunchSpec {
     /// When both `disk_path` and `iso_path` are set, prefer booting from the ISO first
     /// (used for explicit `--iso` repair/reinstall overrides on existing VMs).
     pub boot_iso_first: bool,
+    /// Launch the QEMU window in fullscreen mode.
+    pub fullscreen: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -386,9 +391,9 @@ fn qemu_opt_path(path: &Path) -> String {
     path.display().to_string().replace(',', ",,")
 }
 
-/// Build smooth, desktop-ready QEMU arguments with zero mouse traps, crisp resolution,
-/// Intel i915-safe rendering (`virtio-vga` + `-display sdl`, never `virtio-vga-gl` or `gtk,gl=on`),
-/// and working audio.
+/// Build smooth, desktop-ready QEMU arguments with seamless pointer, USB keyboard,
+/// crisp resolution, Intel i915-safe rendering (`virtio-vga` with `gl=off`, never
+/// `virtio-vga-gl` or `gtk,gl=on`), and working audio.
 pub fn build_qemu_args(spec: &QemuLaunchSpec) -> (Vec<String>, Vec<String>) {
     let (accel_args, warnings) = build_accel_args(&spec.os, &spec.arch, spec.kvm_available);
     let mut args = Vec::with_capacity(48);
@@ -450,16 +455,29 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> (Vec<String>, Vec<String>) {
         (None, None, _) => {}
     }
 
-    // Seamless absolute pointer — eliminates Ctrl+Alt+G mouse capture traps.
+    // Seamless absolute pointer + USB HID keyboard.
     args.extend([
         "-device".to_string(),
         "usb-ehci".to_string(),
         "-device".to_string(),
         "usb-tablet".to_string(),
+        "-device".to_string(),
+        "usb-kbd".to_string(),
     ]);
 
-    // Crisp native aspect ratio with Intel i915-safe software-friendly virtio-vga + SDL.
-    // Never use virtio-vga-gl + gtk,gl=on (freezes Intel i915 hosts).
+    // Crisp native aspect ratio with Intel i915-safe rendering (never virtio-vga-gl or gl=on).
+    // On Linux, use GTK with gl=off + zoom-to-fit=on: avoids sdl2-compat/SDL3 Wayland keyboard
+    // issues, keeps Ctrl+Alt+F and View -> Full Screen working, and avoids stealing host hotkeys
+    // until Ctrl+Alt+G is pressed.
+    let display_arg = if spec.os == "linux" {
+        if spec.fullscreen {
+            "gtk,gl=off,zoom-to-fit=on,full-screen=on".to_string()
+        } else {
+            "gtk,gl=off,zoom-to-fit=on".to_string()
+        }
+    } else {
+        "sdl".to_string()
+    };
     args.extend([
         "-device".to_string(),
         format!(
@@ -469,8 +487,11 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> (Vec<String>, Vec<String>) {
         "-vga".to_string(),
         "none".to_string(),
         "-display".to_string(),
-        "sdl".to_string(),
+        display_arg,
     ]);
+    if spec.fullscreen && spec.os != "linux" {
+        args.push("-full-screen".to_string());
+    }
 
     // Audio support.
     args.extend([
@@ -1025,13 +1046,15 @@ pub fn detect_qemu_install_plan() -> Option<InstallPlan> {
             return Some(InstallPlan {
                 label: "Fedora (dnf)".to_string(),
                 display_command:
-                    "sudo dnf install -y qemu-system-x86 qemu-ui-sdl qemu-img edk2-ovmf".to_string(),
+                    "sudo dnf install -y qemu-system-x86 qemu-ui-gtk qemu-ui-sdl qemu-img edk2-ovmf"
+                        .to_string(),
                 program: "sudo".to_string(),
                 args: vec![
                     "dnf",
                     "install",
                     "-y",
                     "qemu-system-x86",
+                    "qemu-ui-gtk",
                     "qemu-ui-sdl",
                     "qemu-img",
                     "edk2-ovmf",
@@ -1472,7 +1495,7 @@ fn run_interactive(paths: &TryPaths) -> Result<()> {
             if let Ok(num) = effective.parse::<usize>() {
                 if num >= 1 && num <= saved.len() {
                     let vm = saved[num - 1].vm.clone();
-                    return launch_saved_vm(paths, vm, &ovmf_code, None, false, true);
+                    return launch_saved_vm(paths, vm, &ovmf_code, None, false, false, true);
                 }
             }
             println!("Please enter a valid choice from the menu.");
@@ -1502,6 +1525,7 @@ fn run_interactive(paths: &TryPaths) -> Result<()> {
                     cpus,
                     DEFAULT_RESOLUTION,
                     false,
+                    false,
                 );
             }
             "2" => {
@@ -1521,7 +1545,7 @@ fn run_interactive(paths: &TryPaths) -> Result<()> {
                         installer_iso: &iso,
                     },
                 )?;
-                return launch_saved_vm(paths, vm, &ovmf_code, Some(&iso), false, true);
+                return launch_saved_vm(paths, vm, &ovmf_code, Some(&iso), false, false, true);
             }
             other => println!("Invalid choice {:?}. Enter 1 or 2.", other),
         }
@@ -1539,6 +1563,7 @@ fn launch_live_interactive(paths: &TryPaths, ovmf_code: &Path, ovmf_vars_src: &P
         ram_mb,
         cpus,
         DEFAULT_RESOLUTION,
+        false,
         false,
     )
 }
@@ -1583,7 +1608,7 @@ fn launch_new_persistent_interactive(
             installer_iso: &iso,
         },
     )?;
-    launch_saved_vm(paths, vm, ovmf_code, Some(&iso), false, true)
+    launch_saved_vm(paths, vm, ovmf_code, Some(&iso), false, false, true)
 }
 
 fn resolve_iso_for_start(paths: &TryPaths, args: &StartArgs) -> Result<PathBuf> {
@@ -1640,6 +1665,7 @@ fn run_start(paths: &TryPaths, args: &StartArgs, json: bool) -> Result<()> {
             ram_mb,
             cpus,
             &resolution,
+            args.fullscreen,
             args.dry_run,
         );
     }
@@ -1666,6 +1692,7 @@ fn run_start(paths: &TryPaths, args: &StartArgs, json: bool) -> Result<()> {
                 existing,
                 &ovmf_code,
                 override_iso.as_deref(),
+                args.fullscreen,
                 args.dry_run,
                 interactive,
             );
@@ -1700,6 +1727,7 @@ fn run_start(paths: &TryPaths, args: &StartArgs, json: bool) -> Result<()> {
                 disk_path: Some(paths.vm_dir(&vm_name).join("disk.qcow2")),
                 iso_path: Some(iso),
                 boot_iso_first: false,
+                fullscreen: args.fullscreen,
             };
             print_dry_run(&spec);
             return Ok(());
@@ -1716,7 +1744,15 @@ fn run_start(paths: &TryPaths, args: &StartArgs, json: bool) -> Result<()> {
                 installer_iso: &iso,
             },
         )?;
-        return launch_saved_vm(paths, vm, &ovmf_code, Some(&iso), false, interactive);
+        return launch_saved_vm(
+            paths,
+            vm,
+            &ovmf_code,
+            Some(&iso),
+            args.fullscreen,
+            false,
+            interactive,
+        );
     }
 
     // No mode flag passed: default to Live mode when --iso/--yes is supplied.
@@ -1728,6 +1764,7 @@ fn run_start(paths: &TryPaths, args: &StartArgs, json: bool) -> Result<()> {
         ram_mb,
         cpus,
         &resolution,
+        args.fullscreen,
         args.dry_run,
     )
 }
@@ -1757,6 +1794,7 @@ impl Drop for EphemeralDir {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_live(
     ovmf_code: &Path,
     ovmf_vars_src: &Path,
@@ -1764,6 +1802,7 @@ fn launch_live(
     ram_mb: u32,
     cpus: u32,
     resolution: &str,
+    fullscreen: bool,
     dry_run: bool,
 ) -> Result<()> {
     let (width, height) = validate_resolution(resolution)?;
@@ -1797,6 +1836,7 @@ fn launch_live(
         disk_path: None,
         iso_path: Some(iso.to_path_buf()),
         boot_iso_first: true,
+        fullscreen,
     };
 
     if dry_run {
@@ -1807,7 +1847,11 @@ fn launch_live(
     println!();
     println!("Starting Kanso OS Live (zero permanent disk space):");
     print_friendly_launch_summary(&spec, None);
-    exec_qemu(&spec)
+    exec_qemu(&spec)?;
+    println!();
+    println!("Live session ended.");
+    println!("Run `kanso-try` in your terminal anytime to launch again (or `kanso-try uninstall` to remove).");
+    Ok(())
 }
 
 fn launch_saved_vm(
@@ -1815,6 +1859,7 @@ fn launch_saved_vm(
     mut vm: SavedVm,
     ovmf_code: &Path,
     override_iso: Option<&Path>,
+    fullscreen: bool,
     dry_run: bool,
     interactive: bool,
 ) -> Result<()> {
@@ -1849,6 +1894,7 @@ fn launch_saved_vm(
         disk_path: Some(vm.disk_path.clone()),
         iso_path: iso_path.clone(),
         boot_iso_first,
+        fullscreen,
     };
 
     if dry_run {
@@ -1887,23 +1933,38 @@ fn launch_saved_vm(
             vm.installed = true;
             save_vm_meta(paths, &vm)?;
             println!(
-                "Saved! Run `kanso-try` anytime to relaunch `{}`.",
-                vm.name
+                "Saved! Anytime you want to open `{}`, just run `kanso-try` in your terminal (or `kanso-try start --vm {}`).",
+                vm.name, vm.name
+            );
+        } else {
+            println!(
+                "Keeping the installer ISO attached. Run `kanso-try` anytime in your terminal to pick up where you left off."
             );
         }
+    } else {
+        println!();
+        println!(
+            "Kanso OS (`{}`) closed. Run `kanso-try` anytime in your terminal to boot back into it.",
+            vm.name
+        );
     }
 
     Ok(())
 }
 
 fn print_friendly_launch_summary(spec: &QemuLaunchSpec, storage_label: Option<&str>) {
+    let display_label = if spec.os == "linux" {
+        "GTK window"
+    } else {
+        "SDL window"
+    };
     println!(
         "  Memory & CPU: {} GB RAM, {} CPU cores",
         spec.ram_mb / 1024,
         spec.cpus
     );
     println!(
-        "  Display:      {}x{} (SDL window)",
+        "  Display:      {}x{} ({display_label})",
         spec.width, spec.height
     );
     if let Some(storage) = storage_label {
@@ -1911,8 +1972,14 @@ fn print_friendly_launch_summary(spec: &QemuLaunchSpec, storage_label: Option<&s
     } else {
         println!("  Storage:      None (live session)");
     }
-    println!("  Mouse:        Seamless pointer (no Ctrl+Alt+G trap)");
     println!("  Audio:        Enabled");
+    if spec.os == "linux" {
+        println!("  Fullscreen:   Ctrl+Alt+F (or View -> Full Screen)");
+        println!("  OS hotkeys:   Ctrl+Alt+G sends Super/OS keys into Kanso OS (press again to release)");
+    } else {
+        println!("  Fullscreen:   Ctrl+Alt+F");
+        println!("  OS hotkeys:   Ctrl+Alt+G toggles keyboard grab for VM shortcuts");
+    }
 }
 
 fn print_dry_run(spec: &QemuLaunchSpec) {
@@ -1955,7 +2022,7 @@ fn exec_qemu(spec: &QemuLaunchSpec) -> Result<()> {
         if cfg!(target_os = "windows") {
             eprintln!("Hint: If acceleration failed on Windows, enable \"Windows Hypervisor Platform\" in Windows Features and reboot.");
         } else if cfg!(target_os = "linux") {
-            eprintln!("Hint: If SDL display is unavailable, install `qemu-desktop` (Arch), `qemu-system-gui` (Debian/Ubuntu), or `qemu-ui-sdl` (Fedora).");
+            eprintln!("Hint: If the QEMU GTK display is unavailable, install `qemu-desktop` (Arch), `qemu-system-gui` (Debian/Ubuntu), or `qemu-ui-gtk` (Fedora).");
         }
         bail!("Kanso OS VM exited with status {:?}", status.code());
     }
@@ -2442,6 +2509,7 @@ mod tests {
             disk_path: None,
             iso_path: Some(PathBuf::from("/tmp/kanso-os-0.1.0-beta.2-x86_64.iso")),
             boot_iso_first: true,
+            fullscreen: false,
         }
     }
 
@@ -2455,19 +2523,30 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-machine", "q35,accel=kvm"]));
         assert!(args.windows(2).any(|w| w == ["-cpu", "host"]));
 
-        // No Ctrl+Alt+G mouse trap
+        // Seamless pointer + USB keyboard
         assert!(args.windows(2).any(|w| w == ["-device", "usb-ehci"]));
         assert!(args.windows(2).any(|w| w == ["-device", "usb-tablet"]));
+        assert!(args.windows(2).any(|w| w == ["-device", "usb-kbd"]));
 
         // Crisp native aspect ratio & Intel i915-safe graphics (NEVER virtio-vga-gl or gtk,gl=on)
         assert!(args
             .windows(2)
             .any(|w| w == ["-device", "virtio-vga,edid=on,xres=1440,yres=900"]));
         assert!(args.windows(2).any(|w| w == ["-vga", "none"]));
-        assert!(args.windows(2).any(|w| w == ["-display", "sdl"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-display", "gtk,gl=off,zoom-to-fit=on"]));
         assert!(!args.iter().any(|a| a.contains("virtio-vga-gl")));
         assert!(!args.iter().any(|a| a.contains("gtk,gl=on")));
         assert!(!args.iter().any(|a| a.contains("gl=on")));
+
+        // Fullscreen flag on Linux sets full-screen=on on GTK display
+        let mut fs_spec = sample_spec("linux", "x86_64", true);
+        fs_spec.fullscreen = true;
+        let (fs_args, _) = build_qemu_args(&fs_spec);
+        assert!(fs_args
+            .windows(2)
+            .any(|w| w == ["-display", "gtk,gl=off,zoom-to-fit=on,full-screen=on"]));
 
         // Working audio
         assert!(args.windows(2).any(|w| w == ["-device", "ich9-intel-hda"]));
@@ -2488,7 +2567,13 @@ mod tests {
         assert!(win_args
             .windows(2)
             .any(|w| w == ["-cpu", "max,l3-cache=off"]));
+        assert!(win_args.windows(2).any(|w| w == ["-display", "sdl"]));
         assert!(!win_args.iter().any(|a| a.contains("virtio-vga-gl")));
+
+        let mut win_fs = sample_spec("windows", "x86_64", false);
+        win_fs.fullscreen = true;
+        let (win_fs_args, _) = build_qemu_args(&win_fs);
+        assert!(win_fs_args.contains(&"-full-screen".to_string()));
 
         let (intel_mac, intel_warn) = build_qemu_args(&sample_spec("macos", "x86_64", false));
         assert!(intel_warn.is_empty());
