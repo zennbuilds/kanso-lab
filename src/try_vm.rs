@@ -1975,7 +1975,9 @@ fn print_friendly_launch_summary(spec: &QemuLaunchSpec, storage_label: Option<&s
     println!("  Audio:        Enabled");
     if spec.os == "linux" {
         println!("  Fullscreen:   Ctrl+Alt+F (or View -> Full Screen)");
-        println!("  OS hotkeys:   Ctrl+Alt+G sends Super/OS keys into Kanso OS (press again to release)");
+        println!(
+            "  OS hotkeys:   Ctrl+Alt+G sends Super/OS keys into Kanso OS (press again to release)"
+        );
     } else {
         println!("  Fullscreen:   Ctrl+Alt+F");
         println!("  OS hotkeys:   Ctrl+Alt+G toggles keyboard grab for VM shortcuts");
