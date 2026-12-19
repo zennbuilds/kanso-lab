@@ -1,3 +1,4 @@
+pub mod cidata;
 pub mod cli;
 pub mod doctor;
 pub mod grid;
