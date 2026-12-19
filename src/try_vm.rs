@@ -1,36 +1,76 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
-use crate::doctor::find_ovmf_pair;
-use crate::paths::{default_bin_dir, validate_name, validate_resolution};
+use crate::cidata::{
+    detect_host_keyboard, keyboard_label, normalize_keyboard, write_try_live_cidata_iso,
+    SUPPORTED_KEYBOARDS,
+};
+use crate::doctor::{detect_hypervisor, find_ovmf_pair, find_qemu_tool};
+use crate::paths::{default_bin_dir, validate_resolution};
 use crate::uninstall::{detect_qemu_removal_plan, write_audit_log};
 use crate::util::{
-    command_exists, expand_tilde, format_bytes, host_ram_mb, print_json, prompt_line,
-    prompt_yes_no, run_checked, shell_quote,
+    command_exists, expand_tilde, format_bytes, format_ram_label, free_disk_bytes, host_ram_mb,
+    pick_free_port, print_json, prompt_line, prompt_yes_no, run_checked, shell_quote,
 };
 
-pub const DEFAULT_VM_NAME: &str = "kanso-os";
-pub const DEFAULT_DISK_GB: u32 = 25;
-pub const MIN_DISK_GB: u32 = 12;
-pub const MAX_DISK_GB: u32 = 500;
 pub const DEFAULT_RESOLUTION: &str = "1440x900";
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/zennbuilds/kanso-os/releases?per_page=10";
 pub const PAGES_ORIGIN: &str = "https://kanso-os.pages.dev";
 pub const PAGES_RELEASE_JS_URL: &str = "https://kanso-os.pages.dev/release.js";
+pub const KANSO_DOWNLOAD_URL: &str = "https://kanso-os.pages.dev/#download";
+
+/// Real Kanso OS Hyprland shortcuts shown in both the visual launcher and terminal summary.
+pub const KANSO_SHORTCUTS: &[(&str, &str)] = &[
+    ("Super", "Open app launcher"),
+    ("Super + S", "Switch themes"),
+    ("Super + Enter", "Open terminal"),
+    ("Super + Q", "Close window"),
+    ("Super + P", "All shortcuts"),
+];
+
+/// Display viewer backend for `kanso-try`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewerMode {
+    /// Linux: SPICE + `remote-viewer` (live resize, clipboard, hover top bar) with GTK fallback;
+    /// Windows: QEMU GTK (visual `Machine`/`View` top bar) with SDL fallback;
+    /// macOS: QEMU Cocoa (native menu bar) with SDL fallback.
+    #[default]
+    Auto,
+    /// Launch QEMU headless with SPICE and connect `remote-viewer` (`virt-viewer`).
+    Spice,
+    /// Launch QEMU with the native GTK window (`gl=off,grab-on-hover=on,zoom-to-fit=off,show-menubar=on`).
+    Gtk,
+    /// Launch QEMU with the SDL display.
+    Sdl,
+    /// Launch QEMU with the macOS Cocoa display.
+    Cocoa,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResolvedViewer {
+    Spice,
+    Gtk,
+    Sdl,
+    Cocoa,
+}
 
 #[derive(Debug, Parser)]
 #[command(
     name = "kanso-try",
     version,
-    about = "Try Kanso OS live or install it into a smooth, persistent virtual machine"
+    about = "Try Kanso OS live in a temporary virtual machine — nothing on your PC is changed"
 )]
 pub struct TryCli {
     /// Emit machine-readable JSON output (for non-interactive subcommands)
@@ -43,13 +83,11 @@ pub struct TryCli {
 
 #[derive(Debug, Subcommand)]
 pub enum TryCommand {
-    /// Start Kanso OS live or launch/create a persistent VM
+    /// Boot Kanso OS Live right away
     Start(StartArgs),
-    /// List saved Kanso OS VMs and downloaded ISO files
-    List,
-    /// Delete a saved persistent VM so you can start fresh
-    Reset(ResetArgs),
-    /// Cleanly remove Kanso OS VMs, files, optional ISOs, binary, and optionally QEMU
+    /// Check QEMU, UEFI firmware, hardware acceleration, display viewer, and cached ISO
+    Doctor,
+    /// Cleanly remove kanso-try, cached ISO, PATH entry, and optionally tools it installed
     Uninstall(TryUninstallArgs),
 }
 
@@ -61,30 +99,24 @@ pub struct StartArgs {
     /// Direct HTTPS URL to a Kanso OS ISO (downloads and verifies .sha256 if available)
     #[arg(long, conflicts_with = "iso")]
     pub iso_url: Option<String>,
-    /// Boot straight into the live desktop (zero permanent disk space)
-    #[arg(long, conflicts_with = "install")]
-    pub live: bool,
-    /// Install & keep Kanso OS in a persistent virtual machine
-    #[arg(long, conflicts_with = "live")]
-    pub install: bool,
-    /// Name for the persistent VM (default: kanso-os)
+    /// Keyboard layout inside Kanso OS Live (e.g. us, uk, de, fr; auto-detected if omitted)
     #[arg(long)]
-    pub vm: Option<String>,
-    /// Virtual disk size in GB for a new persistent VM (thin-provisioned; default: 25)
-    #[arg(long)]
-    pub disk_gb: Option<u32>,
-    /// RAM in MB for the VM (auto-tuned from host RAM if omitted)
+    pub keyboard: Option<String>,
+    /// RAM in MB for the live VM (auto-tuned from host RAM if omitted)
     #[arg(long)]
     pub ram_mb: Option<u32>,
-    /// CPU core count for the VM (auto-tuned from host CPUs if omitted)
+    /// CPU core count for the live VM (auto-tuned from host CPUs if omitted)
     #[arg(long)]
     pub cpus: Option<u32>,
-    /// Screen resolution as WIDTHxHEIGHT (default: 1440x900)
+    /// Initial screen resolution as WIDTHxHEIGHT (default: 1440x900)
     #[arg(long)]
     pub resolution: Option<String>,
     /// Start the VM window in fullscreen mode
     #[arg(long)]
     pub fullscreen: bool,
+    /// Display viewer backend (auto selects the best top-bar viewer for your OS)
+    #[arg(long, value_enum, default_value_t = ViewerMode::Auto)]
+    pub viewer: ViewerMode,
     /// Show the launch plan and QEMU command without starting the VM
     #[arg(long)]
     pub dry_run: bool,
@@ -93,21 +125,9 @@ pub struct StartArgs {
     pub yes: bool,
 }
 
-#[derive(Debug, Args)]
-pub struct ResetArgs {
-    /// Name of the saved persistent VM to delete
-    pub name: Option<String>,
-    /// Delete all saved persistent VMs
-    #[arg(long)]
-    pub all: bool,
-    /// Skip confirmation prompt
-    #[arg(short = 'y', long)]
-    pub yes: bool,
-}
-
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default)]
 pub struct TryUninstallArgs {
-    /// Skip confirmation prompts (keeps downloaded ISOs and QEMU unless opted in)
+    /// Skip confirmation prompts (removes cached ISOs unless `--keep-iso` is set; keeps tools unless `--remove-deps` is set)
     #[arg(short = 'y', long)]
     pub yes: bool,
     /// Show what would be removed without deleting anything
@@ -119,10 +139,10 @@ pub struct TryUninstallArgs {
     /// Also remove downloaded Kanso OS ISO files
     #[arg(long, conflicts_with = "keep_iso")]
     pub remove_iso: bool,
-    /// Skip prompting to uninstall QEMU
+    /// Keep QEMU / virt-viewer even if kanso-try installed them
     #[arg(long, conflicts_with = "remove_deps")]
     pub keep_deps: bool,
-    /// Also uninstall QEMU without prompting (use with caution)
+    /// Also uninstall tools that kanso-try installed (QEMU / virt-viewer)
     #[arg(long, conflicts_with = "keep_deps")]
     pub remove_deps: bool,
     /// Save the uninstall audit log to this file path
@@ -158,16 +178,8 @@ impl TryPaths {
         self.cache_dir.join("iso")
     }
 
-    pub fn vms_dir(&self) -> PathBuf {
-        self.cache_dir.join("vms")
-    }
-
-    pub fn vm_dir(&self, name: &str) -> PathBuf {
-        self.vms_dir().join(name)
-    }
-
-    pub fn vm_meta_file(&self, name: &str) -> PathBuf {
-        self.vm_dir(name).join("vm.json")
+    pub fn state_file(&self) -> PathBuf {
+        self.config_dir.join("state.json")
     }
 
     pub fn installed_bin(&self) -> PathBuf {
@@ -179,19 +191,57 @@ impl TryPaths {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SavedVm {
-    pub name: String,
-    pub disk_gb: u32,
-    pub ram_mb: u32,
-    pub cpus: u32,
-    pub resolution: String,
-    pub disk_path: PathBuf,
-    pub ovmf_vars_path: PathBuf,
-    pub installer_iso: Option<PathBuf>,
-    pub installed: bool,
-    pub created_unix: u64,
-    pub last_launched_unix: u64,
+/// Minimal persisted state: remembers the user's keyboard preference and tracks *only*
+/// system packages that `kanso-try` itself installed so Uninstall can cleanly offer to remove them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TryState {
+    #[serde(default)]
+    pub installed_qemu: bool,
+    #[serde(default)]
+    pub installed_virt_viewer: bool,
+    #[serde(default)]
+    pub installed_packages: Vec<String>,
+    #[serde(default)]
+    pub keyboard: Option<String>,
+}
+
+impl TryState {
+    pub fn load(paths: &TryPaths) -> Self {
+        let Ok(raw) = fs::read_to_string(paths.state_file()) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self, paths: &TryPaths) -> Result<()> {
+        fs::create_dir_all(&paths.config_dir)?;
+        let raw = serde_json::to_string_pretty(self)? + "\n";
+        fs::write(paths.state_file(), raw)?;
+        Ok(())
+    }
+
+    pub fn has_tracked_tools(&self) -> bool {
+        self.installed_qemu || self.installed_virt_viewer || !self.installed_packages.is_empty()
+    }
+}
+
+/// Snapshot of host tools taken right before `kanso-try` runs an installer so we only
+/// record packages that `kanso-try` actually added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolSnapshot {
+    pub had_qemu: bool,
+    pub had_ovmf: bool,
+    pub had_virt_viewer: bool,
+}
+
+impl ToolSnapshot {
+    pub fn capture() -> Self {
+        Self {
+            had_qemu: find_qemu_tool("qemu-system-x86_64").is_some(),
+            had_ovmf: find_ovmf_pair().is_some(),
+            had_virt_viewer: command_exists("remote-viewer"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -215,7 +265,7 @@ pub struct IsoRelease {
     pub source: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InstallPlan {
     pub label: String,
     pub display_command: String,
@@ -235,40 +285,61 @@ pub struct QemuLaunchSpec {
     pub height: u32,
     pub ovmf_code: PathBuf,
     pub ovmf_vars: PathBuf,
-    pub disk_path: Option<PathBuf>,
-    pub iso_path: Option<PathBuf>,
-    /// When both `disk_path` and `iso_path` are set, prefer booting from the ISO first
-    /// (used for explicit `--iso` repair/reinstall overrides on existing VMs).
-    pub boot_iso_first: bool,
-    /// Launch the QEMU window in fullscreen mode.
+    pub iso_path: PathBuf,
     pub fullscreen: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct TryListOutput {
-    pub vms: Vec<SavedVmSummary>,
-    pub isos: Vec<DiscoveredIso>,
-    pub iso_cache_dir: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SavedVmSummary {
-    #[serde(flatten)]
-    pub vm: SavedVm,
-    pub actual_disk_bytes: u64,
-    pub disk_exists: bool,
+    pub viewer: ResolvedViewer,
+    pub spice_port: Option<u16>,
+    /// Temporary `CIDATA` ISO9660 image containing `kanso-try-live` + keyboard layout
+    /// so Kanso OS boots straight into the Live desktop without showing the installer menu.
+    pub cidata_iso_path: Option<PathBuf>,
+    /// Loopback QMP TCP port for graceful shutdown from callers (e.g. GUI Stop / SPICE close).
+    pub qmp_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TryUninstallSummary {
     pub dry_run: bool,
-    pub removed_vms: Vec<String>,
     pub removed_isos: Vec<String>,
     pub kept_isos: Vec<String>,
     pub removed_paths: Vec<String>,
-    pub qemu_uninstall_attempted: bool,
+    pub path_cleaned: bool,
+    pub deps_uninstall_attempted: bool,
     pub actions: Vec<String>,
     pub saved_log: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadProgress {
+    pub phase: String,
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostAccelStatus {
+    pub backend: String,
+    pub available: bool,
+    pub message: Option<String>,
+    pub fix_command: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TryDoctorOutput {
+    pub os: String,
+    pub arch: String,
+    pub qemu_installed: bool,
+    pub ovmf_found: bool,
+    pub virt_viewer_installed: bool,
+    pub default_viewer: ResolvedViewer,
+    pub accel: HostAccelStatus,
+    pub host_ram_mb: Option<u64>,
+    pub recommended_ram_mb: u32,
+    pub host_cpus: usize,
+    pub recommended_cpus: u32,
+    pub keyboard: String,
+    pub cached_isos: Vec<DiscoveredIso>,
+    pub tracked_tools: TryState,
 }
 
 #[allow(dead_code)]
@@ -280,21 +351,45 @@ enum HostKvmState {
     NotApplicable,
 }
 
+struct TempSessionDir(PathBuf);
+
+impl TempSessionDir {
+    fn create() -> Result<Self> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("kanso-try-live-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create temporary directory {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempSessionDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub fn run(cli: &TryCli) -> Result<()> {
     let paths = TryPaths::resolve()?;
     match &cli.command {
         None => run_interactive(&paths),
         Some(TryCommand::Start(args)) => run_start(&paths, args, cli.json),
-        Some(TryCommand::List) => run_list(&paths, cli.json),
-        Some(TryCommand::Reset(args)) => run_reset(&paths, args, cli.json),
+        Some(TryCommand::Doctor) => run_doctor(&paths, cli.json),
         Some(TryCommand::Uninstall(args)) => run_uninstall(&paths, args, cli.json),
     }
 }
 
 pub fn recommended_try_ram_mb(host_ram_mb: Option<u64>) -> u32 {
     match host_ram_mb {
-        Some(total) if total >= 24_576 => 8192,
-        Some(total) if total >= 12_288 => 6144,
+        Some(total) if total >= 32_768 => 6144,
         Some(total) if total >= 6_144 => 4096,
         Some(_) => 2048,
         None => 4096,
@@ -305,31 +400,110 @@ pub fn recommended_try_cpus(available: usize) -> u32 {
     if available <= 2 {
         available.max(1) as u32
     } else {
-        (available / 2).clamp(2, 8) as u32
+        (available / 2).clamp(2, 4) as u32
     }
 }
 
-pub fn validate_disk_gb(disk_gb: u32) -> Result<u32> {
-    if !(MIN_DISK_GB..=MAX_DISK_GB).contains(&disk_gb) {
-        bail!(
-            "disk size {} GB is out of supported range ({MIN_DISK_GB}..={MAX_DISK_GB} GB)",
-            disk_gb
-        );
-    }
-    Ok(disk_gb)
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn host_cpus() -> usize {
+pub fn host_cpus() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
+}
+
+pub fn effective_keyboard(paths: &TryPaths, override_kb: Option<&str>) -> String {
+    if let Some(kb) = override_kb {
+        return normalize_keyboard(kb);
+    }
+    let state = TryState::load(paths);
+    if let Some(saved) = state.keyboard {
+        return normalize_keyboard(&saved);
+    }
+    detect_host_keyboard()
+}
+
+pub fn check_host_accel() -> HostAccelStatus {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    if os == "linux" {
+        match check_kvm_state() {
+            HostKvmState::Available => HostAccelStatus {
+                backend: "kvm".to_string(),
+                available: true,
+                message: None,
+                fix_command: None,
+            },
+            HostKvmState::PermissionDenied => HostAccelStatus {
+                backend: "kvm".to_string(),
+                available: false,
+                message: Some(
+                    "Hardware virtualization (/dev/kvm) exists, but your user needs permission. Run the command below and log back in for full speed."
+                        .to_string(),
+                ),
+                fix_command: Some("sudo usermod -aG kvm \"$USER\"".to_string()),
+            },
+            HostKvmState::Missing | HostKvmState::NotApplicable => HostAccelStatus {
+                backend: "tcg".to_string(),
+                available: false,
+                message: Some(
+                    "Hardware virtualization (/dev/kvm) was not detected. Enable VT-x / AMD-V in BIOS/UEFI for smooth speed."
+                        .to_string(),
+                ),
+                fix_command: None,
+            },
+        }
+    } else if os == "windows" {
+        let (_, hv_ok) = detect_hypervisor();
+        if hv_ok {
+            HostAccelStatus {
+                backend: "whpx".to_string(),
+                available: true,
+                message: None,
+                fix_command: None,
+            }
+        } else {
+            HostAccelStatus {
+                backend: "whpx".to_string(),
+                available: false,
+                message: Some(
+                    "Windows Hypervisor Platform (WHPX) is not enabled yet. Run this command in an Administrator PowerShell and restart your PC."
+                        .to_string(),
+                ),
+                fix_command: Some(
+                    "Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All"
+                        .to_string(),
+                ),
+            }
+        }
+    } else if os == "macos" && arch == "x86_64" {
+        let (_, hv_ok) = detect_hypervisor();
+        HostAccelStatus {
+            backend: if hv_ok { "hvf" } else { "tcg" }.to_string(),
+            available: hv_ok,
+            message: if hv_ok {
+                None
+            } else {
+                Some("macOS Hypervisor.framework (HVF) is unavailable.".to_string())
+            },
+            fix_command: None,
+        }
+    } else if os == "macos" && arch == "aarch64" {
+        HostAccelStatus {
+            backend: "tcg".to_string(),
+            available: false,
+            message: Some(
+                "Apple Silicon Mac detected: Kanso OS is x86_64, so it runs under software emulation and feels slower than on Linux, Windows, or Intel Macs."
+                    .to_string(),
+            ),
+            fix_command: None,
+        }
+    } else {
+        HostAccelStatus {
+            backend: "unknown".to_string(),
+            available: false,
+            message: None,
+            fix_command: None,
+        }
+    }
 }
 
 fn check_kvm_state() -> HostKvmState {
@@ -387,16 +561,139 @@ pub fn build_accel_args(os: &str, arch: &str, kvm_available: bool) -> (Vec<Strin
 }
 
 fn qemu_opt_path(path: &Path) -> String {
-    // QEMU option values treat ',' as a key=value delimiter; double commas escape literal commas.
-    path.display().to_string().replace(',', ",,")
+    let raw = path.display().to_string();
+    let clean = if cfg!(windows) {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            raw
+        }
+        .replace('\\', "/")
+    } else {
+        raw
+    };
+    clean.replace(',', ",,")
 }
 
-/// Build smooth, desktop-ready QEMU arguments with seamless pointer, USB keyboard,
-/// crisp resolution, Intel i915-safe rendering (`virtio-vga` with `gl=off`, never
-/// `virtio-vga-gl` or `gtk,gl=on`), and working audio.
+fn plain_tool_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if cfg!(windows) {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    raw
+}
+
+/// Check whether the host `qemu-system-x86_64` binary has SPICE support compiled in.
+pub fn qemu_has_spice() -> bool {
+    let Some(qemu_bin) = find_qemu_tool("qemu-system-x86_64") else {
+        return false;
+    };
+    Command::new(qemu_bin)
+        .args(["-spice", "help"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Check whether `qemu-system-x86_64 -display help` advertises a display backend (e.g. `gtk`, `cocoa`, `sdl`).
+pub fn qemu_supports_display(backend: &str) -> bool {
+    let Some(qemu_bin) = find_qemu_tool("qemu-system-x86_64") else {
+        return false;
+    };
+    let Ok(out) = Command::new(qemu_bin).args(["-display", "help"]).output() else {
+        return false;
+    };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text.lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(backend))
+}
+
+/// Choose the best display viewer with a visual top bar for each platform.
+pub fn resolve_viewer_mode(
+    os: &str,
+    requested: ViewerMode,
+    remote_viewer_available: bool,
+    spice_supported: bool,
+    gtk_supported: bool,
+    cocoa_supported: bool,
+) -> Result<ResolvedViewer> {
+    match requested {
+        ViewerMode::Spice => {
+            if !remote_viewer_available {
+                bail!(
+                    "`remote-viewer` (from `virt-viewer`) is required for `--viewer spice`. Install `virt-viewer` or omit `--viewer` to use the built-in display."
+                );
+            }
+            if !spice_supported {
+                bail!("this QEMU build does not include SPICE support; use `--viewer gtk` or `--viewer sdl`.");
+            }
+            Ok(ResolvedViewer::Spice)
+        }
+        ViewerMode::Gtk => Ok(ResolvedViewer::Gtk),
+        ViewerMode::Sdl => Ok(ResolvedViewer::Sdl),
+        ViewerMode::Cocoa => Ok(ResolvedViewer::Cocoa),
+        ViewerMode::Auto => match os {
+            "linux" => {
+                if remote_viewer_available && spice_supported {
+                    Ok(ResolvedViewer::Spice)
+                } else if gtk_supported {
+                    Ok(ResolvedViewer::Gtk)
+                } else {
+                    Ok(ResolvedViewer::Sdl)
+                }
+            }
+            "windows" => {
+                if gtk_supported {
+                    Ok(ResolvedViewer::Gtk)
+                } else {
+                    Ok(ResolvedViewer::Sdl)
+                }
+            }
+            "macos" => {
+                if cocoa_supported {
+                    Ok(ResolvedViewer::Cocoa)
+                } else {
+                    Ok(ResolvedViewer::Sdl)
+                }
+            }
+            _ => Ok(ResolvedViewer::Sdl),
+        },
+    }
+}
+
+pub fn resolve_host_viewer(requested: ViewerMode) -> Result<ResolvedViewer> {
+    resolve_viewer_mode(
+        std::env::consts::OS,
+        requested,
+        command_exists("remote-viewer"),
+        qemu_has_spice(),
+        qemu_supports_display("gtk"),
+        qemu_supports_display("cocoa"),
+    )
+}
+
+/// Build smooth, desktop-ready QEMU arguments for Kanso OS Live:
+/// - Seamless absolute pointer + USB HID keyboard
+/// - Intel i915-safe rendering (`virtio-vga` with `gl=off`, NEVER `virtio-vga-gl` or `gtk,gl=on`)
+/// - Visual top bar on every platform (SPICE hover bar on Linux, GTK `Machine`/`View` bar on Windows/Linux fallback, Cocoa menu bar on macOS)
+/// - `CIDATA` `kanso-try-live` CD-ROM for zero-prompt auto-boot into the Live desktop
+/// - Memory ballooning, audio, and NAT networking
 pub fn build_qemu_args(spec: &QemuLaunchSpec) -> (Vec<String>, Vec<String>) {
     let (accel_args, warnings) = build_accel_args(&spec.os, &spec.arch, spec.kvm_available);
-    let mut args = Vec::with_capacity(48);
+    let mut args = Vec::with_capacity(64);
 
     args.push("-name".to_string());
     args.push(spec.title.clone());
@@ -407,7 +704,11 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> (Vec<String>, Vec<String>) {
     args.push("-m".to_string());
     args.push(format!("{}M", spec.ram_mb));
 
-    // UEFI firmware (read-only code + per-VM writable vars copy).
+    // Allow the guest to return unused RAM pages back to the host.
+    args.push("-device".to_string());
+    args.push("virtio-balloon".to_string());
+
+    // UEFI firmware (read-only code + temporary per-session writable vars copy).
     args.push("-drive".to_string());
     args.push(format!(
         "if=pflash,format=raw,readonly=on,file={}",
@@ -419,40 +720,21 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> (Vec<String>, Vec<String>) {
         qemu_opt_path(&spec.ovmf_vars)
     ));
 
-    if let Some(ref disk) = spec.disk_path {
+    // Boot straight from the Kanso OS Live ISO (no virtual hard disk needed).
+    args.push("-boot".to_string());
+    args.push("order=d".to_string());
+    args.push("-cdrom".to_string());
+    args.push(plain_tool_path(&spec.iso_path));
+
+    // Attach temporary CIDATA marker so Kanso OS skips the installer menu and applies keyboard layout.
+    if let Some(ref cidata) = spec.cidata_iso_path {
         args.push("-drive".to_string());
         args.push(format!(
-            "file={},if=virtio,format=qcow2,discard=unmap",
-            qemu_opt_path(disk)
+            "file={},if=none,id=cidata,media=cdrom,format=raw,readonly=on",
+            qemu_opt_path(cidata)
         ));
-    }
-
-    match (&spec.disk_path, &spec.iso_path, spec.boot_iso_first) {
-        (None, Some(iso), _) => {
-            args.push("-boot".to_string());
-            args.push("order=d".to_string());
-            args.push("-cdrom".to_string());
-            args.push(iso.display().to_string());
-        }
-        (Some(_), Some(iso), false) => {
-            // Blank persistent disk falls through to the ISO; once installed, in-session reboot
-            // boots straight into the installed Kanso OS from the hard disk.
-            args.push("-boot".to_string());
-            args.push("order=cd,menu=on".to_string());
-            args.push("-cdrom".to_string());
-            args.push(iso.display().to_string());
-        }
-        (Some(_), Some(iso), true) => {
-            args.push("-boot".to_string());
-            args.push("order=dc,menu=on".to_string());
-            args.push("-cdrom".to_string());
-            args.push(iso.display().to_string());
-        }
-        (Some(_), None, _) => {
-            args.push("-boot".to_string());
-            args.push("order=c,menu=on".to_string());
-        }
-        (None, None, _) => {}
+        args.push("-device".to_string());
+        args.push("ide-cd,drive=cidata".to_string());
     }
 
     // Seamless absolute pointer + USB HID keyboard.
@@ -466,18 +748,6 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> (Vec<String>, Vec<String>) {
     ]);
 
     // Crisp native aspect ratio with Intel i915-safe rendering (never virtio-vga-gl or gl=on).
-    // On Linux, use GTK with gl=off + zoom-to-fit=on: avoids sdl2-compat/SDL3 Wayland keyboard
-    // issues, keeps Ctrl+Alt+F and View -> Full Screen working, and avoids stealing host hotkeys
-    // until Ctrl+Alt+G is pressed.
-    let display_arg = if spec.os == "linux" {
-        if spec.fullscreen {
-            "gtk,gl=off,zoom-to-fit=on,full-screen=on".to_string()
-        } else {
-            "gtk,gl=off,zoom-to-fit=on".to_string()
-        }
-    } else {
-        "sdl".to_string()
-    };
     args.extend([
         "-device".to_string(),
         format!(
@@ -486,11 +756,48 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> (Vec<String>, Vec<String>) {
         ),
         "-vga".to_string(),
         "none".to_string(),
-        "-display".to_string(),
-        display_arg,
     ]);
-    if spec.fullscreen && spec.os != "linux" {
-        args.push("-full-screen".to_string());
+
+    match spec.viewer {
+        ResolvedViewer::Spice => {
+            let port = spec.spice_port.unwrap_or(5930);
+            args.extend([
+                "-spice".to_string(),
+                format!(
+                    "port={port},addr=127.0.0.1,disable-ticketing=on,image-compression=off,seamless-migration=off"
+                ),
+                "-device".to_string(),
+                "virtio-serial-pci".to_string(),
+                "-chardev".to_string(),
+                "spicevmc,id=vdagent,name=vdagent".to_string(),
+                "-device".to_string(),
+                "virtserialport,chardev=vdagent,name=com.redhat.spice.0".to_string(),
+                "-display".to_string(),
+                "none".to_string(),
+            ]);
+        }
+        ResolvedViewer::Gtk => {
+            // show-menubar=on ensures the visual Machine/View bar (Fullscreen, Quit) is always accessible.
+            // grab-on-hover=on captures Super/VM hotkeys automatically while cursor is inside the window.
+            let display_arg = if spec.fullscreen {
+                "gtk,gl=off,grab-on-hover=on,zoom-to-fit=off,show-menubar=on,full-screen=on"
+            } else {
+                "gtk,gl=off,grab-on-hover=on,zoom-to-fit=off,show-menubar=on"
+            };
+            args.extend(["-display".to_string(), display_arg.to_string()]);
+        }
+        ResolvedViewer::Cocoa => {
+            args.extend(["-display".to_string(), "cocoa".to_string()]);
+            if spec.fullscreen {
+                args.push("-full-screen".to_string());
+            }
+        }
+        ResolvedViewer::Sdl => {
+            args.extend(["-display".to_string(), "sdl".to_string()]);
+            if spec.fullscreen {
+                args.push("-full-screen".to_string());
+            }
+        }
     }
 
     // Audio support.
@@ -501,13 +808,20 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> (Vec<String>, Vec<String>) {
         "hda-duplex".to_string(),
     ]);
 
-    // Zero-config NAT internet access inside the VM.
+    // Zero-config NAT internet access inside Kanso OS Live.
     args.extend([
         "-netdev".to_string(),
         "user,id=net0".to_string(),
         "-device".to_string(),
         "virtio-net-pci,netdev=net0".to_string(),
     ]);
+
+    if let Some(qmp_port) = spec.qmp_port {
+        args.extend([
+            "-qmp".to_string(),
+            format!("tcp:127.0.0.1:{qmp_port},server=on,wait=off"),
+        ]);
+    }
 
     (args, warnings)
 }
@@ -566,9 +880,21 @@ pub fn discover_isos_in_dirs(dirs_with_labels: &[(PathBuf, &'static str)]) -> Ve
 
 pub fn discover_isos(paths: &TryPaths) -> Vec<DiscoveredIso> {
     discover_isos_in_dirs(&[
-        (paths.downloads_dir.clone(), "Downloads"),
         (paths.iso_dir(), "kanso-try cache"),
+        (paths.downloads_dir.clone(), "Downloads"),
     ])
+}
+
+/// Total reclaimable size (cached ISO + binary + config/cache files) shown on the Uninstall button.
+pub fn reclaimable_bytes(paths: &TryPaths) -> u64 {
+    let mut total = 0u64;
+    for iso in discover_isos_in_dirs(&[(paths.iso_dir(), "kanso-try cache")]) {
+        total = total.saturating_add(iso.size_bytes);
+    }
+    if let Ok(meta) = fs::metadata(paths.installed_bin()) {
+        total = total.saturating_add(meta.len());
+    }
+    total
 }
 
 fn sidecar_sha256_path(iso_path: &Path) -> PathBuf {
@@ -626,8 +952,6 @@ pub fn iso_filename_from_url(url: &str) -> Result<String> {
     Ok(segment.to_string())
 }
 
-/// Parse the GitHub Releases API JSON array and return the newest non-draft release
-/// that directly hosts a `*.iso` asset (preferring `x86_64`).
 pub fn parse_github_releases_json(json_text: &str) -> Option<IsoRelease> {
     let value: serde_json::Value = serde_json::from_str(json_text).ok()?;
     let releases = value.as_array()?;
@@ -738,7 +1062,6 @@ fn parse_quoted_string(input: &str) -> Option<String> {
     None
 }
 
-/// Parse `https://kanso-os.pages.dev/release.js` to discover the official R2-hosted ISO.
 pub fn parse_pages_release_js(js_text: &str, base_origin: &str) -> Option<IsoRelease> {
     let raw_url = extract_js_string_field(js_text, "url")?;
     let iso_url = if raw_url.starts_with("https://") {
@@ -794,7 +1117,7 @@ fn fetch_text_url(url: &str) -> Result<String> {
     bail!("neither `curl` nor PowerShell is available to fetch {url}");
 }
 
-fn resolve_latest_iso_release() -> Result<IsoRelease> {
+pub fn resolve_latest_iso_release() -> Result<IsoRelease> {
     if let Ok(gh_json) = fetch_text_url(GITHUB_RELEASES_API) {
         if let Some(release) = parse_github_releases_json(&gh_json) {
             return Ok(release);
@@ -820,7 +1143,6 @@ fn download_file_with_progress(url: &str, dest: &Path) -> Result<()> {
         if status.success() {
             return Ok(());
         }
-        // Exit code 33 indicates HTTP range resume failed (e.g. server rejected Range or stale .part).
         if status.code() == Some(33) {
             let _ = fs::remove_file(dest);
             let retry = Command::new("curl")
@@ -902,18 +1224,246 @@ fn compute_sha256(path: &Path) -> Result<String> {
                 }
             }
         }
-        if command_exists("certutil") {
-            let out = run_checked("certutil", &["-hashfile", &path_str, "SHA256"])?;
-            for line in out.lines() {
-                let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-                if is_valid_sha256_hex(&compact) {
-                    return Ok(compact.to_ascii_lowercase());
+    }
+
+    bail!("no SHA-256 verification tool found (`sha256sum`, `shasum`, or PowerShell)");
+}
+
+fn replace_file(from: &Path, to: &Path) -> Result<()> {
+    if cfg!(windows) && to.exists() {
+        let _ = fs::remove_file(to);
+    }
+    fs::rename(from, to)
+        .with_context(|| format!("failed to move {} to {}", from.display(), to.display()))
+}
+
+fn fetch_content_length(url: &str) -> Option<u64> {
+    if !command_exists("curl") {
+        return None;
+    }
+    let out = Command::new("curl")
+        .args(["-fsSLI", "--max-time", "10", url])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut length = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(n) = v.trim().parse::<u64>() {
+                    length = Some(n);
                 }
             }
         }
     }
+    length
+}
 
-    bail!("no SHA-256 checksum tool found (`sha256sum`, `shasum`, or PowerShell `Get-FileHash`)");
+fn check_free_space_for_download(dir: &Path, expected_bytes: Option<u64>) -> Result<()> {
+    let needed = expected_bytes
+        .map(|b| b.saturating_add(256 * 1024 * 1024))
+        .unwrap_or(2 * 1024 * 1024 * 1024);
+    if let Some(avail) = free_disk_bytes(dir) {
+        if avail < needed {
+            bail!(
+                "not enough free disk space in {} (available {}, need at least {})",
+                dir.display(),
+                format_bytes(avail),
+                format_bytes(needed)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Download (or reuse a verified cached copy of) a Kanso OS ISO release, reporting progress
+/// updates to `on_progress`.
+pub fn download_iso_release_with_progress<F>(
+    paths: &TryPaths,
+    release: &IsoRelease,
+    mut on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(DownloadProgress),
+{
+    if !release.iso_url.starts_with("https://") {
+        bail!(
+            "refusing to download ISO over non-HTTPS URL: {}",
+            release.iso_url
+        );
+    }
+    fs::create_dir_all(paths.iso_dir())?;
+    let final_path = paths.iso_dir().join(&release.file_name);
+
+    on_progress(DownloadProgress {
+        phase: "checking".into(),
+        bytes_done: 0,
+        bytes_total: None,
+        message: format!("Checking Kanso OS {}...", release.version),
+    });
+
+    let expected_sha = match (&release.sha256, &release.sha256_url) {
+        (Some(hash), _) => Some(hash.clone()),
+        (None, Some(sha_url)) => fetch_text_url(sha_url)
+            .ok()
+            .and_then(|txt| parse_sha256_text(&txt, Some(&release.file_name))),
+        (None, None) => None,
+    };
+
+    if final_path.is_file() {
+        let size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        if let Some(ref expected) = expected_sha {
+            on_progress(DownloadProgress {
+                phase: "verifying".into(),
+                bytes_done: size,
+                bytes_total: Some(size),
+                message: "Verifying cached Kanso OS image...".into(),
+            });
+            let actual = compute_sha256(&final_path)?;
+            if actual == *expected {
+                let _ = fs::write(
+                    sidecar_sha256_path(&final_path),
+                    format!("{actual}  {}\n", release.file_name),
+                );
+                on_progress(DownloadProgress {
+                    phase: "done".into(),
+                    bytes_done: size,
+                    bytes_total: Some(size),
+                    message: "Cached image verified.".into(),
+                });
+                return Ok(final_path);
+            }
+            let _ = fs::remove_file(&final_path);
+        } else {
+            on_progress(DownloadProgress {
+                phase: "done".into(),
+                bytes_done: size,
+                bytes_total: Some(size),
+                message: "Using cached Kanso OS image.".into(),
+            });
+            return Ok(final_path);
+        }
+    }
+
+    let bytes_total = fetch_content_length(&release.iso_url);
+    check_free_space_for_download(&paths.iso_dir(), bytes_total)?;
+    let part_path = paths.iso_dir().join(format!("{}.part", release.file_name));
+
+    if !command_exists("curl") {
+        on_progress(DownloadProgress {
+            phase: "downloading".into(),
+            bytes_done: 0,
+            bytes_total,
+            message: format!("Downloading Kanso OS {}...", release.version),
+        });
+        download_file_with_progress(&release.iso_url, &part_path)?;
+    } else {
+        let dest_str = part_path.display().to_string();
+        let url = release.iso_url.clone();
+        let mut child = Command::new("curl")
+            .args(["-fsSL", "-C", "-", "-o", &dest_str, &url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to spawn curl")?;
+
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            let done = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+            on_progress(DownloadProgress {
+                phase: "downloading".into(),
+                bytes_done: done,
+                bytes_total,
+                message: format!("Downloading Kanso OS {}...", release.version),
+            });
+            std::thread::sleep(Duration::from_millis(250));
+        };
+
+        if !status.success() {
+            if status.code() == Some(33) {
+                let _ = fs::remove_file(&part_path);
+                let mut retry = Command::new("curl")
+                    .args(["-fsSL", "-o", &dest_str, &url])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .context("failed to retry curl download")?;
+                let retry_status = loop {
+                    if let Some(st) = retry.try_wait()? {
+                        break st;
+                    }
+                    let done = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                    on_progress(DownloadProgress {
+                        phase: "downloading".into(),
+                        bytes_done: done,
+                        bytes_total,
+                        message: format!("Downloading Kanso OS {}...", release.version),
+                    });
+                    std::thread::sleep(Duration::from_millis(250));
+                };
+                if !retry_status.success() {
+                    bail!("download failed (curl exit {:?})", retry_status.code());
+                }
+            } else {
+                let mut err = String::new();
+                if let Some(mut se) = child.stderr.take() {
+                    let _ = se.read_to_string(&mut err);
+                }
+                bail!(
+                    "download failed (curl exit {:?}): {}",
+                    status.code(),
+                    err.trim()
+                );
+            }
+        }
+    }
+
+    let final_size = fs::metadata(&part_path).map(|m| m.len()).ok();
+    if let Some(ref expected) = expected_sha {
+        on_progress(DownloadProgress {
+            phase: "verifying".into(),
+            bytes_done: final_size.unwrap_or(0),
+            bytes_total: final_size.or(bytes_total),
+            message: "Verifying download integrity...".into(),
+        });
+        let actual = compute_sha256(&part_path)?;
+        if actual != *expected {
+            let _ = fs::remove_file(&part_path);
+            bail!(
+                "SHA-256 checksum mismatch for {} (expected {expected}, got {actual})",
+                release.file_name
+            );
+        }
+        replace_file(&part_path, &final_path)?;
+        let _ = fs::write(
+            sidecar_sha256_path(&final_path),
+            format!("{actual}  {}\n", release.file_name),
+        );
+        on_progress(DownloadProgress {
+            phase: "done".into(),
+            bytes_done: final_size.unwrap_or(0),
+            bytes_total: final_size.or(bytes_total),
+            message: format!("Verified {}", &actual[..12]),
+        });
+    } else {
+        replace_file(&part_path, &final_path)?;
+        on_progress(DownloadProgress {
+            phase: "done".into(),
+            bytes_done: final_size.unwrap_or(0),
+            bytes_total: final_size.or(bytes_total),
+            message: format!("Downloaded {}", release.file_name),
+        });
+    }
+
+    Ok(final_path)
 }
 
 fn download_iso_release(paths: &TryPaths, release: &IsoRelease) -> Result<PathBuf> {
@@ -926,7 +1476,6 @@ fn download_iso_release(paths: &TryPaths, release: &IsoRelease) -> Result<PathBu
     fs::create_dir_all(paths.iso_dir())?;
     let final_path = paths.iso_dir().join(&release.file_name);
 
-    // Resolve expected checksum before starting the large download when a .sha256 URL is given.
     let expected_sha = match (&release.sha256, &release.sha256_url) {
         (Some(hash), _) => Some(hash.clone()),
         (None, Some(sha_url)) => fetch_text_url(sha_url)
@@ -937,10 +1486,7 @@ fn download_iso_release(paths: &TryPaths, release: &IsoRelease) -> Result<PathBu
 
     if final_path.is_file() {
         if let Some(ref expected) = expected_sha {
-            println!(
-                "Found cached {}, verifying checksum...",
-                final_path.display()
-            );
+            println!("Found cached {}, verifying checksum...", release.file_name);
             let actual = compute_sha256(&final_path)?;
             if actual == *expected {
                 println!("  [ok] SHA-256 verified ({})", &actual[..12]);
@@ -966,8 +1512,9 @@ fn download_iso_release(paths: &TryPaths, release: &IsoRelease) -> Result<PathBu
         "Downloading Kanso OS {}{size_suffix} from {}...",
         release.version, release.source
     );
-    println!("  Saving to: {}", final_path.display());
 
+    let bytes_total = fetch_content_length(&release.iso_url);
+    check_free_space_for_download(&paths.iso_dir(), bytes_total)?;
     let part_path = paths.iso_dir().join(format!("{}.part", release.file_name));
     download_file_with_progress(&release.iso_url, &part_path)?;
 
@@ -977,19 +1524,18 @@ fn download_iso_release(paths: &TryPaths, release: &IsoRelease) -> Result<PathBu
         if actual != *expected {
             let _ = fs::remove_file(&part_path);
             bail!(
-                "SHA-256 checksum mismatch for {}!\n  expected: {expected}\n  actual:   {actual}\nThe corrupted download was deleted. Please try again.",
+                "SHA-256 checksum mismatch for {} (expected {expected}, got {actual}). The corrupted file was deleted.",
                 release.file_name
             );
         }
         println!("  [ok] SHA-256 verified ({})", &actual[..12]);
-        fs::rename(&part_path, &final_path)?;
+        replace_file(&part_path, &final_path)?;
         let _ = fs::write(
             sidecar_sha256_path(&final_path),
             format!("{actual}  {}\n", release.file_name),
         );
     } else {
-        fs::rename(&part_path, &final_path)?;
-        println!("  [warn] No .sha256 checksum was published for this URL; skipped verification.");
+        replace_file(&part_path, &final_path)?;
     }
 
     Ok(final_path)
@@ -1012,30 +1558,40 @@ fn download_from_direct_url(paths: &TryPaths, url: &str) -> Result<PathBuf> {
     download_iso_release(paths, &release)
 }
 
+/// Detect the 1-click install plan for QEMU (+ tiny `virt-viewer` on Linux so SPICE live resize,
+/// clipboard sharing, and the hover top bar work out of the box).
 pub fn detect_qemu_install_plan() -> Option<InstallPlan> {
     #[cfg(target_os = "linux")]
     {
         if command_exists("pacman") {
             return Some(InstallPlan {
                 label: "Arch Linux (pacman)".to_string(),
-                display_command: "sudo pacman -S --needed qemu-desktop edk2-ovmf".to_string(),
+                display_command: "sudo pacman -S --needed qemu-desktop edk2-ovmf virt-viewer"
+                    .to_string(),
                 program: "sudo".to_string(),
-                args: vec!["pacman", "-S", "--needed", "qemu-desktop", "edk2-ovmf"]
-                    .into_iter()
-                    .map(String::from)
-                    .collect(),
+                args: vec![
+                    "pacman",
+                    "-S",
+                    "--needed",
+                    "qemu-desktop",
+                    "edk2-ovmf",
+                    "virt-viewer",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
             });
         }
         if command_exists("apt-get") {
             return Some(InstallPlan {
                 label: "Debian / Ubuntu (apt)".to_string(),
                 display_command:
-                    "sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-system-gui qemu-utils ovmf"
+                    "sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-utils ovmf virt-viewer"
                         .to_string(),
                 program: "sh".to_string(),
                 args: vec![
                     "-c",
-                    "sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-system-gui qemu-utils ovmf",
+                    "sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-utils ovmf virt-viewer",
                 ]
                 .into_iter()
                 .map(String::from)
@@ -1046,7 +1602,7 @@ pub fn detect_qemu_install_plan() -> Option<InstallPlan> {
             return Some(InstallPlan {
                 label: "Fedora (dnf)".to_string(),
                 display_command:
-                    "sudo dnf install -y qemu-system-x86 qemu-ui-gtk qemu-ui-sdl qemu-img edk2-ovmf"
+                    "sudo dnf install -y qemu-system-x86 qemu-ui-gtk qemu-ui-sdl edk2-ovmf virt-viewer"
                         .to_string(),
                 program: "sudo".to_string(),
                 args: vec![
@@ -1056,8 +1612,27 @@ pub fn detect_qemu_install_plan() -> Option<InstallPlan> {
                     "qemu-system-x86",
                     "qemu-ui-gtk",
                     "qemu-ui-sdl",
-                    "qemu-img",
                     "edk2-ovmf",
+                    "virt-viewer",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            });
+        }
+        if command_exists("zypper") {
+            return Some(InstallPlan {
+                label: "openSUSE (zypper)".to_string(),
+                display_command: "sudo zypper install -y qemu-x86 qemu-ovmf-x86_64 virt-viewer"
+                    .to_string(),
+                program: "sudo".to_string(),
+                args: vec![
+                    "zypper",
+                    "install",
+                    "-y",
+                    "qemu-x86",
+                    "qemu-ovmf-x86_64",
+                    "virt-viewer",
                 ]
                 .into_iter()
                 .map(String::from)
@@ -1086,7 +1661,7 @@ pub fn detect_qemu_install_plan() -> Option<InstallPlan> {
         if command_exists("winget") {
             return Some(InstallPlan {
                 label: "Windows (winget)".to_string(),
-                display_command: "winget install --id SoftwareFreedomConservancy.QEMU --exact"
+                display_command: "winget install --id SoftwareFreedomConservancy.QEMU --exact --accept-source-agreements --accept-package-agreements"
                     .to_string(),
                 program: "winget".to_string(),
                 args: vec![
@@ -1094,6 +1669,8 @@ pub fn detect_qemu_install_plan() -> Option<InstallPlan> {
                     "--id",
                     "SoftwareFreedomConservancy.QEMU",
                     "--exact",
+                    "--accept-source-agreements",
+                    "--accept-package-agreements",
                 ]
                 .into_iter()
                 .map(String::from)
@@ -1105,12 +1682,246 @@ pub fn detect_qemu_install_plan() -> Option<InstallPlan> {
     None
 }
 
-fn ensure_vm_dependencies(interactive: bool) -> Result<(PathBuf, PathBuf)> {
-    let missing_qemu = !command_exists("qemu-system-x86_64");
-    let missing_img = !command_exists("qemu-img");
+/// Record ONLY the tools that `kanso-try` actually added during setup (never marking pre-existing tools).
+pub fn record_installed_tools(paths: &TryPaths, before: ToolSnapshot) -> Result<TryState> {
+    let after = ToolSnapshot::capture();
+    let mut state = TryState::load(paths);
+
+    let added_qemu = !before.had_qemu && after.had_qemu;
+    let added_ovmf = !before.had_ovmf && after.had_ovmf;
+    let added_vv = !before.had_virt_viewer && after.had_virt_viewer;
+
+    if added_qemu || added_ovmf {
+        state.installed_qemu = true;
+    }
+    if added_vv {
+        state.installed_virt_viewer = true;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut pkgs: Vec<String> = state.installed_packages.clone();
+        let mut push_unique = |name: &str| {
+            if !pkgs.iter().any(|p| p == name) {
+                pkgs.push(name.to_string());
+            }
+        };
+        if command_exists("pacman") {
+            if added_qemu {
+                push_unique("qemu-desktop");
+            }
+            if added_ovmf {
+                push_unique("edk2-ovmf");
+            }
+            if added_vv {
+                push_unique("virt-viewer");
+            }
+        } else if command_exists("apt-get") {
+            if added_qemu {
+                push_unique("qemu-system-x86");
+                push_unique("qemu-utils");
+            }
+            if added_ovmf {
+                push_unique("ovmf");
+            }
+            if added_vv {
+                push_unique("virt-viewer");
+            }
+        } else if command_exists("dnf") {
+            if added_qemu {
+                push_unique("qemu-system-x86");
+                push_unique("qemu-ui-gtk");
+                push_unique("qemu-ui-sdl");
+            }
+            if added_ovmf {
+                push_unique("edk2-ovmf");
+            }
+            if added_vv {
+                push_unique("virt-viewer");
+            }
+        } else if command_exists("zypper") {
+            if added_qemu {
+                push_unique("qemu-x86");
+            }
+            if added_ovmf {
+                push_unique("qemu-ovmf-x86_64");
+            }
+            if added_vv {
+                push_unique("virt-viewer");
+            }
+        }
+        state.installed_packages = pkgs;
+    }
+
+    state.save(paths)?;
+    Ok(state)
+}
+
+/// Build an uninstall plan strictly for the tools that `kanso-try` itself installed.
+/// Returns `None` if the user already had QEMU installed before using `kanso-try`.
+pub fn detect_tracked_tool_removal_plan(state: &TryState) -> Option<InstallPlan> {
+    if !state.has_tracked_tools() {
+        return None;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut pkgs = state.installed_packages.clone();
+        if pkgs.is_empty() {
+            if command_exists("pacman") {
+                if state.installed_qemu {
+                    pkgs.extend(["qemu-desktop".into(), "edk2-ovmf".into()]);
+                }
+                if state.installed_virt_viewer {
+                    pkgs.push("virt-viewer".into());
+                }
+            } else if command_exists("apt-get") {
+                if state.installed_qemu {
+                    pkgs.extend(["qemu-system-x86".into(), "ovmf".into()]);
+                }
+                if state.installed_virt_viewer {
+                    pkgs.push("virt-viewer".into());
+                }
+            } else if command_exists("dnf") {
+                if state.installed_qemu {
+                    pkgs.extend(["qemu-system-x86".into(), "edk2-ovmf".into()]);
+                }
+                if state.installed_virt_viewer {
+                    pkgs.push("virt-viewer".into());
+                }
+            } else if command_exists("zypper") {
+                if state.installed_qemu {
+                    pkgs.extend(["qemu-x86".into(), "qemu-ovmf-x86_64".into()]);
+                }
+                if state.installed_virt_viewer {
+                    pkgs.push("virt-viewer".into());
+                }
+            }
+        }
+        if pkgs.is_empty() {
+            return None;
+        }
+        let label = if state.installed_qemu && state.installed_virt_viewer {
+            "QEMU + virt-viewer"
+        } else if state.installed_virt_viewer {
+            "virt-viewer"
+        } else {
+            "QEMU"
+        };
+        if command_exists("pacman") {
+            let mut args = vec![
+                "pacman".to_string(),
+                "-Rns".to_string(),
+                "--noconfirm".to_string(),
+            ];
+            args.extend(pkgs.iter().cloned());
+            let display = format!("sudo pacman -Rns {}", pkgs.join(" "));
+            return Some(InstallPlan {
+                label: label.to_string(),
+                display_command: display,
+                program: "sudo".to_string(),
+                args,
+            });
+        }
+        if command_exists("apt-get") {
+            let mut args = vec![
+                "apt-get".to_string(),
+                "remove".to_string(),
+                "-y".to_string(),
+            ];
+            args.extend(pkgs.iter().cloned());
+            let display = format!("sudo apt-get remove -y {}", pkgs.join(" "));
+            return Some(InstallPlan {
+                label: label.to_string(),
+                display_command: display,
+                program: "sudo".to_string(),
+                args,
+            });
+        }
+        if command_exists("dnf") {
+            let mut args = vec!["dnf".to_string(), "remove".to_string(), "-y".to_string()];
+            args.extend(pkgs.iter().cloned());
+            let display = format!("sudo dnf remove -y {}", pkgs.join(" "));
+            return Some(InstallPlan {
+                label: label.to_string(),
+                display_command: display,
+                program: "sudo".to_string(),
+                args,
+            });
+        }
+        if command_exists("zypper") {
+            let mut args = vec!["zypper".to_string(), "remove".to_string(), "-y".to_string()];
+            args.extend(pkgs.iter().cloned());
+            let display = format!("sudo zypper remove -y {}", pkgs.join(" "));
+            return Some(InstallPlan {
+                label: label.to_string(),
+                display_command: display,
+                program: "sudo".to_string(),
+                args,
+            });
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if state.installed_qemu && command_exists("brew") {
+            return Some(InstallPlan {
+                label: "QEMU".to_string(),
+                display_command: "brew uninstall qemu".to_string(),
+                program: "brew".to_string(),
+                args: vec!["uninstall".into(), "qemu".into()],
+            });
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if state.installed_qemu && command_exists("winget") {
+            return Some(InstallPlan {
+                label: "QEMU".to_string(),
+                display_command: "winget uninstall --id SoftwareFreedomConservancy.QEMU --exact"
+                    .to_string(),
+                program: "winget".to_string(),
+                args: vec![
+                    "uninstall".into(),
+                    "--id".into(),
+                    "SoftwareFreedomConservancy.QEMU".into(),
+                    "--exact".into(),
+                ],
+            });
+        }
+    }
+
+    None
+}
+
+/// Build a GUI-safe privilege-escalated command (`pkexec` on Linux when available) from an `InstallPlan`.
+pub fn gui_install_command(plan: &InstallPlan) -> (String, Vec<String>) {
+    if cfg!(target_os = "linux") && plan.program == "sudo" && command_exists("pkexec") {
+        let mut args = plan.args.clone();
+        if !args.is_empty() {
+            return ("pkexec".to_string(), args);
+        }
+        args.push(plan.program.clone());
+        return ("pkexec".to_string(), args);
+    }
+    if cfg!(target_os = "linux") && plan.program == "sh" && command_exists("pkexec") {
+        if let Some(cmd) = plan.args.get(1) {
+            let un_sudo = cmd.replace("sudo ", "");
+            return (
+                "pkexec".to_string(),
+                vec!["sh".to_string(), "-c".to_string(), un_sudo],
+            );
+        }
+    }
+    (plan.program.clone(), plan.args.clone())
+}
+
+pub fn ensure_vm_dependencies(paths: &TryPaths, interactive: bool) -> Result<(PathBuf, PathBuf)> {
+    let missing_qemu = find_qemu_tool("qemu-system-x86_64").is_none();
     let ovmf = find_ovmf_pair();
 
-    if !missing_qemu && !missing_img {
+    if !missing_qemu {
         if let Some(pair) = ovmf {
             return Ok(pair);
         }
@@ -1118,21 +1929,19 @@ fn ensure_vm_dependencies(interactive: bool) -> Result<(PathBuf, PathBuf)> {
 
     let mut missing_items = Vec::new();
     if missing_qemu {
-        missing_items.push("QEMU (qemu-system-x86_64)");
-    }
-    if missing_img {
-        missing_items.push("qemu-img");
+        missing_items.push("QEMU");
     }
     if ovmf.is_none() {
-        missing_items.push("UEFI firmware (OVMF / edk2)");
+        missing_items.push("UEFI firmware (OVMF)");
     }
 
     println!();
-    println!("Missing requirement(s): {}", missing_items.join(", "));
+    println!("Required tools missing: {}", missing_items.join(", "));
     if let Some(plan) = detect_qemu_install_plan() {
-        println!("Install command for {}:", plan.label);
+        println!("Install command ({}):", plan.label);
         println!("  {}", plan.display_command);
-        if interactive && prompt_yes_no("Run this install command now?", false)? {
+        if interactive && prompt_yes_no("Install these tools now?", true)? {
+            let before = ToolSnapshot::capture();
             let status = Command::new(&plan.program)
                 .args(&plan.args)
                 .stdin(Stdio::inherit())
@@ -1143,504 +1952,174 @@ fn ensure_vm_dependencies(interactive: bool) -> Result<(PathBuf, PathBuf)> {
             if !status.success() {
                 bail!("install command exited with status {:?}", status.code());
             }
-            if command_exists("qemu-system-x86_64") && command_exists("qemu-img") {
+            let _ = record_installed_tools(paths, before);
+            if find_qemu_tool("qemu-system-x86_64").is_some() {
                 if let Some(pair) = find_ovmf_pair() {
-                    println!("  [ok] Required VM tools are ready.");
+                    println!("  [ok] Required tools are ready.");
                     return Ok(pair);
                 }
             }
             bail!(
-                "install finished, but QEMU or UEFI firmware was not detected in PATH yet. Restart your terminal and run `kanso-try` again."
+                "install finished, but QEMU or UEFI firmware was not detected yet. Restart your terminal and run `kanso-try` again."
             );
         }
         bail!(
-            "please install the missing tools with:\n  {}\nthen run `kanso-try` again.",
+            "please install the required tools with:\n  {}\nthen run `kanso-try` again.",
             plan.display_command
         );
     }
 
+    if cfg!(target_os = "windows") {
+        bail!("please install QEMU (`winget install --id SoftwareFreedomConservancy.QEMU --exact`), then run `kanso-try` again.");
+    }
     bail!(
-        "please install QEMU (with SDL display support) and OVMF/edk2 UEFI firmware, then run `kanso-try` again."
+        "please install QEMU (with GTK or SDL display support) and OVMF/edk2 UEFI firmware, then run `kanso-try` again."
     );
 }
 
 fn print_host_notices() {
-    match check_kvm_state() {
-        HostKvmState::PermissionDenied => {
+    let accel = check_host_accel();
+    if !accel.available {
+        if let Some(msg) = accel.message {
             println!();
-            println!("Note: /dev/kvm exists, but your user cannot access it yet.");
-            println!("For full hardware speed, add yourself to the kvm group and log back in:");
-            println!("  sudo usermod -aG kvm \"$USER\"");
-        }
-        HostKvmState::Missing => {
-            println!();
-            println!("Note: /dev/kvm was not detected. Enable VT-x / AMD-V in BIOS/UEFI for smooth hardware speed.");
-        }
-        HostKvmState::Available | HostKvmState::NotApplicable => {}
-    }
-}
-
-pub fn list_saved_vms(paths: &TryPaths) -> Vec<SavedVmSummary> {
-    let dir = paths.vms_dir();
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut vms = Vec::new();
-    for entry in entries.flatten() {
-        let meta_path = entry.path().join("vm.json");
-        let Ok(raw) = fs::read_to_string(&meta_path) else {
-            continue;
-        };
-        let Ok(vm) = serde_json::from_str::<SavedVm>(&raw) else {
-            continue;
-        };
-        let disk_meta = fs::metadata(&vm.disk_path).ok();
-        let disk_exists = disk_meta.is_some();
-        let actual_disk_bytes = disk_meta.map(|m| m.len()).unwrap_or(0);
-        vms.push(SavedVmSummary {
-            vm,
-            actual_disk_bytes,
-            disk_exists,
-        });
-    }
-    vms.sort_by(|a, b| {
-        b.vm.last_launched_unix
-            .cmp(&a.vm.last_launched_unix)
-            .then_with(|| a.vm.name.cmp(&b.vm.name))
-    });
-    vms
-}
-
-fn save_vm_meta(paths: &TryPaths, vm: &SavedVm) -> Result<()> {
-    let dir = paths.vm_dir(&vm.name);
-    fs::create_dir_all(&dir)?;
-    let raw = serde_json::to_string_pretty(vm)? + "\n";
-    fs::write(paths.vm_meta_file(&vm.name), raw)?;
-    Ok(())
-}
-
-fn load_vm_meta(paths: &TryPaths, name: &str) -> Result<Option<SavedVm>> {
-    let clean = validate_name(name)?;
-    let meta_path = paths.vm_meta_file(&clean);
-    if !meta_path.is_file() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(&meta_path)
-        .with_context(|| format!("failed to read {}", meta_path.display()))?;
-    let vm: SavedVm = serde_json::from_str(&raw)
-        .with_context(|| format!("invalid metadata in {}", meta_path.display()))?;
-    Ok(Some(vm))
-}
-
-struct NewVmSpec<'a> {
-    name: &'a str,
-    disk_gb: u32,
-    ram_mb: u32,
-    cpus: u32,
-    resolution: &'a str,
-    ovmf_vars_src: &'a Path,
-    installer_iso: &'a Path,
-}
-
-fn create_persistent_vm(paths: &TryPaths, spec: NewVmSpec<'_>) -> Result<SavedVm> {
-    let clean = validate_name(spec.name)?;
-    let disk_gb = validate_disk_gb(spec.disk_gb)?;
-    validate_resolution(spec.resolution)?;
-
-    let vm_dir = paths.vm_dir(&clean);
-    fs::create_dir_all(&vm_dir)?;
-    let disk_path = vm_dir.join("disk.qcow2");
-    let ovmf_vars_path = vm_dir.join("OVMF_VARS.fd");
-
-    run_checked(
-        "qemu-img",
-        &[
-            "create",
-            "-f",
-            "qcow2",
-            &disk_path.display().to_string(),
-            &format!("{disk_gb}G"),
-        ],
-    )?;
-    fs::copy(spec.ovmf_vars_src, &ovmf_vars_path)?;
-
-    let ts = now_unix();
-    let vm = SavedVm {
-        name: clean,
-        disk_gb,
-        ram_mb: spec.ram_mb,
-        cpus: spec.cpus,
-        resolution: spec.resolution.to_string(),
-        disk_path,
-        ovmf_vars_path,
-        installer_iso: Some(spec.installer_iso.to_path_buf()),
-        installed: false,
-        created_unix: ts,
-        last_launched_unix: ts,
-    };
-    save_vm_meta(paths, &vm)?;
-    Ok(vm)
-}
-
-fn strip_surrounding_quotes(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2 {
-        let bytes = trimmed.as_bytes();
-        if (bytes[0] == b'"' && bytes[trimmed.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[trimmed.len() - 1] == b'\'')
-        {
-            return &trimmed[1..trimmed.len() - 1];
+            println!("Note: {msg}");
+            if let Some(cmd) = accel.fix_command {
+                println!("  {cmd}");
+            }
         }
     }
-    trimmed
 }
 
-fn prompt_iso_interactive(paths: &TryPaths) -> Result<PathBuf> {
+fn resolve_iso_interactive(paths: &TryPaths) -> Result<PathBuf> {
     let found = discover_isos(paths);
-    println!();
-    println!("Step 1 — Choose a Kanso OS ISO:");
-    if !found.is_empty() {
-        for (idx, iso) in found.iter().enumerate() {
-            let check_badge = if iso.has_sha256_sidecar {
-                " [verified]"
-            } else {
-                ""
-            };
-            println!(
-                "  [{}] {} ({}) — {}{}",
-                idx + 1,
-                iso.file_name,
-                format_bytes(iso.size_bytes),
-                iso.source_label,
-                check_badge
-            );
-        }
-    } else {
+    if let Some(existing) = found.first() {
         println!(
-            "  (No kanso-os-*.iso found in {} or {})",
-            paths.downloads_dir.display(),
-            paths.iso_dir().display()
+            "Using cached Kanso OS image: {} ({})",
+            existing.file_name,
+            format_bytes(existing.size_bytes)
         );
+        return Ok(existing.path.clone());
     }
-    println!("  [D] Download the latest official Kanso OS ISO automatically");
-    println!("  [P] Enter a custom path to an ISO file");
-    println!();
 
-    let default_choice = if found.is_empty() { "D" } else { "1" };
-    loop {
-        let choice = prompt_line(&format!("Select ISO (default {default_choice}): "))?;
-        let effective = if choice.is_empty() {
-            default_choice.to_string()
-        } else {
-            choice
-        };
-
-        if effective.eq_ignore_ascii_case("d") {
-            let release = resolve_latest_iso_release()?;
-            return download_iso_release(paths, &release);
-        }
-        if effective.eq_ignore_ascii_case("p") {
-            let raw = prompt_line("ISO file path: ")?;
-            let cleaned = strip_surrounding_quotes(&raw);
-            if cleaned.is_empty() {
-                println!("Please enter a file path.");
-                continue;
-            }
-            let expanded = expand_tilde(cleaned);
-            match fs::canonicalize(&expanded) {
-                Ok(abs) if abs.is_file() => return Ok(abs),
-                _ => println!("File not found: {}", expanded.display()),
-            }
-            continue;
-        }
-        if let Ok(num) = effective.parse::<usize>() {
-            if num >= 1 && num <= found.len() {
-                return Ok(found[num - 1].path.clone());
-            }
-        }
-        println!("Please enter a valid choice from the list above.");
-    }
+    let release = resolve_latest_iso_release()?;
+    download_iso_release(paths, &release)
 }
 
-fn prompt_resolution_interactive(default_res: &str) -> Result<String> {
+fn prompt_keyboard_choice(current: &str) -> Result<String> {
     println!();
-    println!("Screen resolution:");
-    println!("  [1] 1280x800  (compact laptop)");
-    println!("  [2] 1440x900  (recommended crisp default)");
-    println!("  [3] 1600x1000 (roomy laptop)");
-    println!("  [4] 1920x1080 (Full HD)");
-    println!("  [5] Custom WIDTHxHEIGHT");
-
-    loop {
-        let choice = prompt_line(&format!("Resolution [1-5] (default {default_res}): "))?;
-        match choice.as_str() {
-            "" => return Ok(default_res.to_string()),
-            "1" => return Ok("1280x800".to_string()),
-            "2" => return Ok("1440x900".to_string()),
-            "3" => return Ok("1600x1000".to_string()),
-            "4" => return Ok("1920x1080".to_string()),
-            "5" => {
-                let raw = prompt_line("Enter WIDTHxHEIGHT (e.g. 2560x1440): ")?;
-                match validate_resolution(&raw) {
-                    Ok(_) => return Ok(raw),
-                    Err(err) => println!("{err}"),
-                }
-            }
-            other => println!("Invalid choice {:?}. Enter 1-5.", other),
+    println!("Choose keyboard layout:");
+    for (idx, (code, label)) in SUPPORTED_KEYBOARDS.iter().enumerate() {
+        let marker = if *code == current { " (current)" } else { "" };
+        println!("  [{:>2}] {:<10} {}{}", idx + 1, code, label, marker);
+    }
+    let raw = prompt_line(&format!("Layout number or code [{}]: ", current))?;
+    if raw.is_empty() {
+        return Ok(current.to_string());
+    }
+    if let Ok(num) = raw.parse::<usize>() {
+        if num >= 1 && num <= SUPPORTED_KEYBOARDS.len() {
+            return Ok(SUPPORTED_KEYBOARDS[num - 1].0.to_string());
         }
     }
+    Ok(normalize_keyboard(&raw))
 }
 
-fn prompt_disk_gb_interactive() -> Result<u32> {
-    println!();
-    println!("How much virtual disk space should we reserve? (Default: {DEFAULT_DISK_GB} GB)");
-    println!("It is thin-provisioned — it only uses real disk space as files are written inside Kanso OS.");
-    loop {
-        let raw = prompt_line(&format!(
-            "Disk size in GB [{MIN_DISK_GB}-{MAX_DISK_GB}] (default {DEFAULT_DISK_GB}): "
-        ))?;
-        if raw.is_empty() {
-            return Ok(DEFAULT_DISK_GB);
-        }
-        let stripped = raw
-            .trim_end_matches(|c: char| {
-                c.eq_ignore_ascii_case(&'g') || c.eq_ignore_ascii_case(&'b')
-            })
-            .trim();
-        match stripped
-            .parse::<u32>()
-            .ok()
-            .and_then(|n| validate_disk_gb(n).ok())
-        {
-            Some(gb) => return Ok(gb),
-            None => println!("Please enter a number between {MIN_DISK_GB} and {MAX_DISK_GB}."),
-        }
-    }
-}
-
-fn run_interactive(paths: &TryPaths) -> Result<()> {
+pub fn run_interactive(paths: &TryPaths) -> Result<()> {
     println!("Try Kanso OS");
-    println!("Run Kanso OS safely in a virtual machine — nothing on your main drive changes.");
+    println!("Boot Kanso OS Live in a temporary window — nothing on your PC is changed.");
 
-    let (ovmf_code, ovmf_vars_src) = ensure_vm_dependencies(true)?;
+    let (ovmf_code, ovmf_vars_src) = ensure_vm_dependencies(paths, true)?;
     print_host_notices();
 
-    let saved = list_saved_vms(paths);
-    if !saved.is_empty() {
-        println!();
-        println!("Your saved Kanso OS VMs:");
-        for (idx, item) in saved.iter().enumerate() {
-            let status = if item.vm.installed {
-                "installed"
-            } else {
-                "installer ready"
-            };
-            println!(
-                "  [{}] {} — {} ({} used of {} GB)",
-                idx + 1,
-                item.vm.name,
-                status,
-                format_bytes(item.actual_disk_bytes),
-                item.vm.disk_gb
-            );
-        }
-        println!();
-        println!("Other options:");
-        println!("  [L] Try Live (uses zero permanent disk space)");
-        println!("  [N] Install & Keep a new persistent VM");
-        println!("  [R] Reset / delete a saved VM");
-        println!("  [U] Uninstall kanso-try");
-        println!();
+    let mut keyboard = effective_keyboard(paths, None);
+    let cached = discover_isos(paths);
+    let ram_mb = recommended_try_ram_mb(host_ram_mb());
+    let cpus = recommended_try_cpus(host_cpus());
 
-        loop {
-            let choice = prompt_line("Selection (default 1): ")?;
-            let effective = if choice.is_empty() {
-                "1".to_string()
-            } else {
-                choice
-            };
-
-            if effective.eq_ignore_ascii_case("l") {
-                return launch_live_interactive(paths, &ovmf_code, &ovmf_vars_src);
-            }
-            if effective.eq_ignore_ascii_case("n") {
-                return launch_new_persistent_interactive(paths, &ovmf_code, &ovmf_vars_src);
-            }
-            if effective.eq_ignore_ascii_case("r") {
-                return run_reset(
-                    paths,
-                    &ResetArgs {
-                        name: None,
-                        all: false,
-                        yes: false,
-                    },
-                    false,
-                );
-            }
-            if effective.eq_ignore_ascii_case("u") {
-                return run_uninstall(
-                    paths,
-                    &TryUninstallArgs {
-                        yes: false,
-                        dry_run: false,
-                        keep_iso: false,
-                        remove_iso: false,
-                        keep_deps: false,
-                        remove_deps: false,
-                        save_log: None,
-                    },
-                    false,
-                );
-            }
-            if let Ok(num) = effective.parse::<usize>() {
-                if num >= 1 && num <= saved.len() {
-                    let vm = saved[num - 1].vm.clone();
-                    return launch_saved_vm(paths, vm, &ovmf_code, None, false, false, true);
-                }
-            }
-            println!("Please enter a valid choice from the menu.");
-        }
+    println!();
+    if let Some(iso) = cached.first() {
+        println!(
+            "  Image:     {} ({}, ready)",
+            iso.file_name,
+            format_bytes(iso.size_bytes)
+        );
+    } else {
+        println!("  Image:     Will download latest Kanso OS Live ISO automatically");
     }
-
-    let iso = prompt_iso_interactive(paths)?;
-    println!();
-    println!("Step 2 — Choose how to run Kanso OS:");
+    println!("  Keyboard:  {} ({})", keyboard_label(&keyboard), keyboard);
     println!(
-        "  [1] Try Live       — Boot straight into the live desktop (zero permanent disk space)"
+        "  Memory:    {} RAM · {} CPUs",
+        format_ram_label(ram_mb),
+        cpus
     );
-    println!("  [2] Install & Keep — Create a persistent VM so your apps and settings stay saved");
     println!();
+    println!("Press Enter to start Kanso OS, [K] to change keyboard, or [U] to uninstall.");
 
     loop {
-        let mode = prompt_line("Mode [1/2] (default 1): ")?;
-        match mode.as_str() {
-            "" | "1" => {
-                let ram_mb = recommended_try_ram_mb(host_ram_mb());
-                let cpus = recommended_try_cpus(host_cpus());
-                return launch_live(
-                    &ovmf_code,
-                    &ovmf_vars_src,
-                    &iso,
-                    ram_mb,
-                    cpus,
-                    DEFAULT_RESOLUTION,
-                    false,
-                    false,
-                );
-            }
-            "2" => {
-                let disk_gb = prompt_disk_gb_interactive()?;
-                let resolution = prompt_resolution_interactive(DEFAULT_RESOLUTION)?;
-                let ram_mb = recommended_try_ram_mb(host_ram_mb());
-                let cpus = recommended_try_cpus(host_cpus());
-                let vm = create_persistent_vm(
-                    paths,
-                    NewVmSpec {
-                        name: DEFAULT_VM_NAME,
-                        disk_gb,
-                        ram_mb,
-                        cpus,
-                        resolution: &resolution,
-                        ovmf_vars_src: &ovmf_vars_src,
-                        installer_iso: &iso,
-                    },
-                )?;
-                return launch_saved_vm(paths, vm, &ovmf_code, Some(&iso), false, false, true);
-            }
-            other => println!("Invalid choice {:?}. Enter 1 or 2.", other),
+        let input = prompt_line("Action [Enter = Try Kanso OS / K / U]: ")?;
+        if input.eq_ignore_ascii_case("k") {
+            keyboard = prompt_keyboard_choice(&keyboard)?;
+            let mut state = TryState::load(paths);
+            state.keyboard = Some(keyboard.clone());
+            let _ = state.save(paths);
+            println!(
+                "  Keyboard set to {} ({}).",
+                keyboard_label(&keyboard),
+                keyboard
+            );
+            continue;
         }
+        if input.eq_ignore_ascii_case("u") {
+            return run_uninstall(paths, &TryUninstallArgs::default(), false);
+        }
+        if input.is_empty()
+            || input.eq_ignore_ascii_case("y")
+            || input.eq_ignore_ascii_case("start")
+        {
+            break;
+        }
+        println!("Press Enter to start, K for keyboard, or U to uninstall.");
     }
-}
 
-fn launch_live_interactive(paths: &TryPaths, ovmf_code: &Path, ovmf_vars_src: &Path) -> Result<()> {
-    let iso = prompt_iso_interactive(paths)?;
-    let ram_mb = recommended_try_ram_mb(host_ram_mb());
-    let cpus = recommended_try_cpus(host_cpus());
-    launch_live(
-        ovmf_code,
-        ovmf_vars_src,
-        &iso,
-        ram_mb,
-        cpus,
-        DEFAULT_RESOLUTION,
-        false,
-        false,
-    )
-}
-
-fn launch_new_persistent_interactive(
-    paths: &TryPaths,
-    ovmf_code: &Path,
-    ovmf_vars_src: &Path,
-) -> Result<()> {
-    let iso = prompt_iso_interactive(paths)?;
-    let name = loop {
-        let raw = prompt_line(&format!("Name for this VM (default {DEFAULT_VM_NAME}): "))?;
-        let candidate = if raw.is_empty() {
-            DEFAULT_VM_NAME.to_string()
-        } else {
-            raw
-        };
-        match validate_name(&candidate) {
-            Ok(clean) => {
-                if paths.vm_meta_file(&clean).is_file() {
-                    println!("A VM named `{clean}` already exists. Choose a different name or reset it first.");
-                    continue;
-                }
-                break clean;
-            }
-            Err(err) => println!("{err}"),
-        }
-    };
-    let disk_gb = prompt_disk_gb_interactive()?;
-    let resolution = prompt_resolution_interactive(DEFAULT_RESOLUTION)?;
-    let ram_mb = recommended_try_ram_mb(host_ram_mb());
-    let cpus = recommended_try_cpus(host_cpus());
-    let vm = create_persistent_vm(
-        paths,
-        NewVmSpec {
-            name: &name,
-            disk_gb,
+    loop {
+        let iso = resolve_iso_interactive(paths)?;
+        launch_live(
+            &ovmf_code,
+            &ovmf_vars_src,
+            &iso,
+            &keyboard,
             ram_mb,
             cpus,
-            resolution: &resolution,
-            ovmf_vars_src,
-            installer_iso: &iso,
-        },
-    )?;
-    launch_saved_vm(paths, vm, ovmf_code, Some(&iso), false, false, true)
-}
+            DEFAULT_RESOLUTION,
+            false,
+            ViewerMode::Auto,
+            false,
+        )?;
 
-fn resolve_iso_for_start(paths: &TryPaths, args: &StartArgs) -> Result<PathBuf> {
-    if let Some(ref iso) = args.iso {
-        let expanded = expand_tilde(&iso.display().to_string());
-        return fs::canonicalize(&expanded)
-            .with_context(|| format!("ISO file not found: {}", expanded.display()));
-    }
-    if let Some(ref url) = args.iso_url {
-        return download_from_direct_url(paths, url);
-    }
-    if args.yes {
-        let found = discover_isos(paths);
-        if let Some(first) = found.first() {
-            return Ok(first.path.clone());
+        let bytes = reclaimable_bytes(paths);
+        println!();
+        println!("Thanks for trying Kanso OS!");
+        println!("  Download & install guide: {KANSO_DOWNLOAD_URL}");
+        println!();
+        println!("  [1] Try again (launches immediately from cache)");
+        if bytes > 0 {
+            println!("  [2] Uninstall & free {}", format_bytes(bytes));
+        } else {
+            println!("  [2] Uninstall kanso-try");
         }
-        let release = resolve_latest_iso_release()?;
-        return download_iso_release(paths, &release);
+        println!("  [3] Exit");
+        let next = prompt_line("Choice [3]: ")?;
+        match next.as_str() {
+            "1" => continue,
+            "2" => return run_uninstall(paths, &TryUninstallArgs::default(), false),
+            _ => return Ok(()),
+        }
     }
-    prompt_iso_interactive(paths)
 }
 
-fn run_start(paths: &TryPaths, args: &StartArgs, json: bool) -> Result<()> {
-    let interactive = !args.yes && !json && !args.dry_run;
-    let (ovmf_code, ovmf_vars_src) = if args.dry_run {
-        find_ovmf_pair()
-            .unwrap_or_else(|| (PathBuf::from("OVMF_CODE.fd"), PathBuf::from("OVMF_VARS.fd")))
-    } else {
-        ensure_vm_dependencies(interactive)?
-    };
-
-    if !json {
+fn run_start(paths: &TryPaths, args: &StartArgs, _json: bool) -> Result<()> {
+    let (ovmf_code, ovmf_vars_src) = ensure_vm_dependencies(paths, !args.yes)?;
+    if !args.dry_run {
         print_host_notices();
     }
 
@@ -1650,193 +2129,194 @@ fn run_start(paths: &TryPaths, args: &StartArgs, json: bool) -> Result<()> {
     let cpus = args
         .cpus
         .unwrap_or_else(|| recommended_try_cpus(host_cpus()));
-    let resolution = args
-        .resolution
-        .clone()
-        .unwrap_or_else(|| DEFAULT_RESOLUTION.to_string());
-    validate_resolution(&resolution)?;
+    let resolution = args.resolution.as_deref().unwrap_or(DEFAULT_RESOLUTION);
+    validate_resolution(resolution)?;
 
-    if args.live {
-        let iso = resolve_iso_for_start(paths, args)?;
-        return launch_live(
-            &ovmf_code,
-            &ovmf_vars_src,
-            &iso,
-            ram_mb,
-            cpus,
-            &resolution,
-            args.fullscreen,
-            args.dry_run,
-        );
+    let keyboard = effective_keyboard(paths, args.keyboard.as_deref());
+    if let Some(ref explicit_kb) = args.keyboard {
+        let mut state = TryState::load(paths);
+        state.keyboard = Some(normalize_keyboard(explicit_kb));
+        let _ = state.save(paths);
     }
 
-    let vm_name = validate_name(args.vm.as_deref().unwrap_or(DEFAULT_VM_NAME))?;
-    if let Some(mut existing) = load_vm_meta(paths, &vm_name)? {
-        if !args.install {
-            if args.ram_mb.is_some() {
-                existing.ram_mb = ram_mb;
-            }
-            if args.cpus.is_some() {
-                existing.cpus = cpus;
-            }
-            if args.resolution.is_some() {
-                existing.resolution = resolution;
-            }
-            let override_iso = if args.iso.is_some() || args.iso_url.is_some() {
-                Some(resolve_iso_for_start(paths, args)?)
-            } else {
-                None
-            };
-            return launch_saved_vm(
-                paths,
-                existing,
-                &ovmf_code,
-                override_iso.as_deref(),
-                args.fullscreen,
-                args.dry_run,
-                interactive,
-            );
+    let iso = if let Some(ref iso_path) = args.iso {
+        let expanded = expand_tilde(&iso_path.display().to_string());
+        if !expanded.is_file() {
+            bail!("ISO file not found: {}", expanded.display());
         }
-        bail!(
-            "persistent VM `{vm_name}` already exists. Run `kanso-try start --vm {vm_name}` to launch it, or `kanso-try reset {vm_name}` to start over."
-        );
-    }
+        expanded
+    } else if let Some(ref url) = args.iso_url {
+        download_from_direct_url(paths, url)?
+    } else {
+        resolve_iso_interactive(paths)?
+    };
 
-    if args.install || args.disk_gb.is_some() || args.vm.is_some() {
-        let iso = resolve_iso_for_start(paths, args)?;
-        let disk_gb = if let Some(gb) = args.disk_gb {
-            validate_disk_gb(gb)?
-        } else if interactive {
-            prompt_disk_gb_interactive()?
-        } else {
-            DEFAULT_DISK_GB
-        };
-        if args.dry_run {
-            let (width, height) = validate_resolution(&resolution)?;
-            let spec = QemuLaunchSpec {
-                os: std::env::consts::OS.to_string(),
-                arch: std::env::consts::ARCH.to_string(),
-                kvm_available: check_kvm_state() == HostKvmState::Available,
-                title: format!("Kanso OS - {vm_name}"),
-                cpus,
-                ram_mb,
-                width,
-                height,
-                ovmf_code,
-                ovmf_vars: paths.vm_dir(&vm_name).join("OVMF_VARS.fd"),
-                disk_path: Some(paths.vm_dir(&vm_name).join("disk.qcow2")),
-                iso_path: Some(iso),
-                boot_iso_first: false,
-                fullscreen: args.fullscreen,
-            };
-            print_dry_run(&spec);
-            return Ok(());
-        }
-        let vm = create_persistent_vm(
-            paths,
-            NewVmSpec {
-                name: &vm_name,
-                disk_gb,
-                ram_mb,
-                cpus,
-                resolution: &resolution,
-                ovmf_vars_src: &ovmf_vars_src,
-                installer_iso: &iso,
-            },
-        )?;
-        return launch_saved_vm(
-            paths,
-            vm,
-            &ovmf_code,
-            Some(&iso),
-            args.fullscreen,
-            false,
-            interactive,
-        );
-    }
-
-    // No mode flag passed: default to Live mode when --iso/--yes is supplied.
-    let iso = resolve_iso_for_start(paths, args)?;
     launch_live(
         &ovmf_code,
         &ovmf_vars_src,
         &iso,
+        &keyboard,
         ram_mb,
         cpus,
-        &resolution,
+        resolution,
         args.fullscreen,
+        args.viewer,
         args.dry_run,
     )
 }
 
-struct EphemeralDir(PathBuf);
+fn run_doctor(paths: &TryPaths, json: bool) -> Result<()> {
+    let qemu_installed = find_qemu_tool("qemu-system-x86_64").is_some();
+    let ovmf_found = find_ovmf_pair().is_some();
+    let virt_viewer_installed = command_exists("remote-viewer");
+    let default_viewer = resolve_host_viewer(ViewerMode::Auto).unwrap_or(ResolvedViewer::Sdl);
+    let accel = check_host_accel();
+    let total_ram = host_ram_mb();
+    let cpus = host_cpus();
+    let keyboard = effective_keyboard(paths, None);
+    let cached_isos = discover_isos(paths);
+    let tracked_tools = TryState::load(paths);
 
-impl EphemeralDir {
-    fn create(prefix: &str) -> Result<Self> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("{prefix}{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("failed to create temporary folder {}", dir.display()))?;
-        Ok(Self(dir))
+    let out = TryDoctorOutput {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        qemu_installed,
+        ovmf_found,
+        virt_viewer_installed,
+        default_viewer,
+        accel,
+        host_ram_mb: total_ram,
+        recommended_ram_mb: recommended_try_ram_mb(total_ram),
+        host_cpus: cpus,
+        recommended_cpus: recommended_try_cpus(cpus),
+        keyboard,
+        cached_isos,
+        tracked_tools,
+    };
+
+    if json {
+        return print_json(&out);
     }
 
-    fn path(&self) -> &Path {
-        &self.0
+    println!("kanso-try doctor ({}/{})", out.os, out.arch);
+    println!(
+        "  QEMU:         {}",
+        if out.qemu_installed {
+            "ready"
+        } else {
+            "missing"
+        }
+    );
+    println!(
+        "  UEFI (OVMF):  {}",
+        if out.ovmf_found { "ready" } else { "missing" }
+    );
+    println!(
+        "  Viewer:       {:?}{}",
+        out.default_viewer,
+        if out.virt_viewer_installed {
+            " (virt-viewer installed)"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "  Acceleration: {} ({})",
+        out.accel.backend,
+        if out.accel.available {
+            "active"
+        } else {
+            "software fallback"
+        }
+    );
+    println!(
+        "  Keyboard:     {} ({})",
+        keyboard_label(&out.keyboard),
+        out.keyboard
+    );
+    println!(
+        "  Live memory:  {} RAM · {} CPUs",
+        format_ram_label(out.recommended_ram_mb),
+        out.recommended_cpus
+    );
+    if let Some(iso) = out.cached_isos.first() {
+        println!(
+            "  Cached ISO:   {} ({})",
+            iso.file_name,
+            format_bytes(iso.size_bytes)
+        );
+    } else {
+        println!("  Cached ISO:   none yet (downloads on first launch)");
     }
+    if let Some(ref msg) = out.accel.message {
+        println!();
+        println!("Note: {msg}");
+        if let Some(ref cmd) = out.accel.fix_command {
+            println!("  {cmd}");
+        }
+    }
+    Ok(())
 }
 
-impl Drop for EphemeralDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
+/// Launch Kanso OS Live directly from the ISO (zero virtual disk, zero leftover files),
+/// attaching a temporary `CIDATA` `kanso-try-live` marker so Kanso OS skips the installer menu
+/// and applies the user's keyboard layout automatically.
 #[allow(clippy::too_many_arguments)]
-fn launch_live(
+pub fn launch_live_with_hook<F>(
     ovmf_code: &Path,
     ovmf_vars_src: &Path,
     iso: &Path,
+    keyboard: &str,
     ram_mb: u32,
     cpus: u32,
     resolution: &str,
     fullscreen: bool,
+    requested_viewer: ViewerMode,
     dry_run: bool,
-) -> Result<()> {
+    on_started: F,
+) -> Result<()>
+where
+    F: FnOnce(u32, Option<u16>, ResolvedViewer),
+{
     let (width, height) = validate_resolution(resolution)?;
-
-    // Ephemeral directory holds a temporary copy of OVMF_VARS.fd so zero permanent disk state remains.
-    let tmp_dir = if dry_run {
-        None
+    let viewer = resolve_host_viewer(requested_viewer)?;
+    let spice_port = if viewer == ResolvedViewer::Spice {
+        Some(pick_free_port()?)
     } else {
-        Some(EphemeralDir::create("kanso-try-live-")?)
+        None
     };
-    let vars_copy = match &tmp_dir {
-        Some(dir) => {
-            let p = dir.path().join("OVMF_VARS.fd");
-            fs::copy(ovmf_vars_src, &p)?;
-            p
-        }
-        None => ovmf_vars_src.to_path_buf(),
-    };
+    let qmp_port = if dry_run { None } else { pick_free_port().ok() };
+
+    let tmp_dir = TempSessionDir::create()?;
+    let tmp_vars = tmp_dir.path().join("OVMF_VARS.fd");
+    fs::copy(ovmf_vars_src, &tmp_vars).with_context(|| {
+        format!(
+            "failed to copy UEFI vars from {} to {}",
+            ovmf_vars_src.display(),
+            tmp_vars.display()
+        )
+    })?;
+
+    let cidata_iso = tmp_dir.path().join("cidata.iso");
+    write_try_live_cidata_iso(&cidata_iso, keyboard)?;
 
     let spec = QemuLaunchSpec {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         kvm_available: check_kvm_state() == HostKvmState::Available,
-        title: "Kanso OS (Live)".to_string(),
+        title: "Kanso OS Live".to_string(),
         cpus,
         ram_mb,
         width,
         height,
         ovmf_code: ovmf_code.to_path_buf(),
-        ovmf_vars: vars_copy,
-        disk_path: None,
-        iso_path: Some(iso.to_path_buf()),
-        boot_iso_first: true,
+        ovmf_vars: tmp_vars,
+        iso_path: iso.to_path_buf(),
         fullscreen,
+        viewer,
+        spice_port,
+        cidata_iso_path: Some(cidata_iso),
+        qmp_port,
     };
 
     if dry_run {
@@ -1845,150 +2325,89 @@ fn launch_live(
     }
 
     println!();
-    println!("Starting Kanso OS Live (zero permanent disk space):");
-    print_friendly_launch_summary(&spec, None);
-    exec_qemu(&spec)?;
-    println!();
-    println!("Live session ended.");
-    println!("Run `kanso-try` in your terminal anytime to launch again (or `kanso-try uninstall` to remove).");
+    println!("Starting Kanso OS Live (temporary session — nothing on your PC changes):");
+    print_friendly_launch_summary(&spec, keyboard);
+    exec_qemu_with_hook(&spec, |pid, qmp| on_started(pid, qmp, viewer))?;
     Ok(())
 }
 
-fn launch_saved_vm(
-    paths: &TryPaths,
-    mut vm: SavedVm,
+#[allow(clippy::too_many_arguments)]
+pub fn launch_live(
     ovmf_code: &Path,
-    override_iso: Option<&Path>,
+    ovmf_vars_src: &Path,
+    iso: &Path,
+    keyboard: &str,
+    ram_mb: u32,
+    cpus: u32,
+    resolution: &str,
     fullscreen: bool,
+    requested_viewer: ViewerMode,
     dry_run: bool,
-    interactive: bool,
 ) -> Result<()> {
-    let (width, height) = validate_resolution(&vm.resolution)?;
-    let (iso_path, boot_iso_first) = if let Some(iso) = override_iso {
-        (Some(iso.to_path_buf()), vm.installed)
-    } else if !vm.installed {
-        (vm.installer_iso.clone().filter(|p| p.is_file()), false)
-    } else {
-        (None, false)
-    };
-
-    if !vm.installed && iso_path.is_none() {
-        bail!(
-            "VM `{}` has not finished installing yet, and its installer ISO is no longer available. Pass `--iso <path>` or run `kanso-try reset {}`.",
-            vm.name,
-            vm.name
-        );
-    }
-
-    let spec = QemuLaunchSpec {
-        os: std::env::consts::OS.to_string(),
-        arch: std::env::consts::ARCH.to_string(),
-        kvm_available: check_kvm_state() == HostKvmState::Available,
-        title: format!("Kanso OS - {}", vm.name),
-        cpus: vm.cpus,
-        ram_mb: vm.ram_mb,
-        width,
-        height,
-        ovmf_code: ovmf_code.to_path_buf(),
-        ovmf_vars: vm.ovmf_vars_path.clone(),
-        disk_path: Some(vm.disk_path.clone()),
-        iso_path: iso_path.clone(),
-        boot_iso_first,
+    launch_live_with_hook(
+        ovmf_code,
+        ovmf_vars_src,
+        iso,
+        keyboard,
+        ram_mb,
+        cpus,
+        resolution,
         fullscreen,
+        requested_viewer,
+        dry_run,
+        |_, _, _| {},
+    )
+}
+
+fn print_friendly_launch_summary(spec: &QemuLaunchSpec, keyboard: &str) {
+    let display_label = match spec.viewer {
+        ResolvedViewer::Spice => "SPICE + remote-viewer (live resize & clipboard)",
+        ResolvedViewer::Gtk => "QEMU GTK (top View/Machine bar)",
+        ResolvedViewer::Cocoa => "QEMU Cocoa (macOS menu bar)",
+        ResolvedViewer::Sdl => "QEMU SDL",
     };
-
-    if dry_run {
-        print_dry_run(&spec);
-        return Ok(());
-    }
-
-    vm.last_launched_unix = now_unix();
-    save_vm_meta(paths, &vm)?;
-
-    let actual_bytes = fs::metadata(&vm.disk_path).map(|m| m.len()).unwrap_or(0);
+    println!(
+        "  Resources:  {} RAM · {} CPUs · {}x{} ({display_label})",
+        format_ram_label(spec.ram_mb),
+        spec.cpus,
+        spec.width,
+        spec.height
+    );
+    println!(
+        "  Keyboard:   {} ({})",
+        keyboard_label(keyboard),
+        normalize_keyboard(keyboard)
+    );
     println!();
-    println!("Starting Kanso OS (`{}`):", vm.name);
-    print_friendly_launch_summary(
-        &spec,
-        Some(&format!(
-            "{} used of {} GB (thin-provisioned)",
-            format_bytes(actual_bytes),
-            vm.disk_gb
-        )),
-    );
-    if !vm.installed {
-        println!("Tip: Run the Kanso OS installer inside the window. After installation finishes and you reboot, Kanso OS will start from the virtual disk.");
-    }
-
-    exec_qemu(&spec)?;
-
-    if !vm.installed && interactive {
-        let disk_bytes_after = fs::metadata(&vm.disk_path).map(|m| m.len()).unwrap_or(0);
-        let looks_installed = disk_bytes_after > 500 * 1024 * 1024;
-        println!();
-        if prompt_yes_no(
-            "Did you finish installing Kanso OS? Detach the installer ISO so next time boots straight into your system?",
-            looks_installed,
-        )? {
-            vm.installed = true;
-            save_vm_meta(paths, &vm)?;
-            println!(
-                "Saved! Anytime you want to open `{}`, just run `kanso-try` in your terminal (or `kanso-try start --vm {}`).",
-                vm.name, vm.name
-            );
-        } else {
-            println!(
-                "Keeping the installer ISO attached. Run `kanso-try` anytime in your terminal to pick up where you left off."
-            );
+    println!("  Window & escape controls:");
+    match spec.viewer {
+        ResolvedViewer::Spice => {
+            println!("    Release mouse/keys:  Shift+F12 (or move cursor out of window)");
+            println!("    Fullscreen & Exit:   Hover top edge for the toolbar, or Shift+F11");
         }
-    } else {
-        println!();
-        println!(
-            "Kanso OS (`{}`) closed. Run `kanso-try` anytime in your terminal to boot back into it.",
-            vm.name
-        );
+        ResolvedViewer::Gtk => {
+            println!("    Release mouse/keys:  Ctrl+Alt+G");
+            println!("    Fullscreen & Exit:   Ctrl+Alt+F, or use View / Machine in the top bar");
+        }
+        ResolvedViewer::Cocoa => {
+            println!("    Release mouse/keys:  Ctrl+Alt+G");
+            println!("    Fullscreen & Exit:   Use the View / Machine menu in the macOS menu bar");
+        }
+        ResolvedViewer::Sdl => {
+            println!("    Release mouse/keys:  Ctrl+Alt+G");
+            println!("    Fullscreen:          Ctrl+Alt+F");
+        }
     }
-
-    Ok(())
-}
-
-fn print_friendly_launch_summary(spec: &QemuLaunchSpec, storage_label: Option<&str>) {
-    let display_label = if spec.os == "linux" {
-        "GTK window"
-    } else {
-        "SDL window"
-    };
-    println!(
-        "  Memory & CPU: {} GB RAM, {} CPU cores",
-        spec.ram_mb / 1024,
-        spec.cpus
-    );
-    println!(
-        "  Display:      {}x{} ({display_label})",
-        spec.width, spec.height
-    );
-    if let Some(storage) = storage_label {
-        println!("  Storage:      {storage}");
-    } else {
-        println!("  Storage:      None (live session)");
-    }
-    println!("  Audio:        Enabled");
-    if spec.os == "linux" {
-        println!("  Fullscreen:   Ctrl+Alt+F (or View -> Full Screen)");
-        println!(
-            "  OS hotkeys:   Ctrl+Alt+G sends Super/OS keys into Kanso OS (press again to release)"
-        );
-    } else {
-        println!("  Fullscreen:   Ctrl+Alt+F");
-        println!("  OS hotkeys:   Ctrl+Alt+G toggles keyboard grab for VM shortcuts");
+    println!();
+    println!("  Try in Kanso OS:");
+    for (keys, desc) in KANSO_SHORTCUTS {
+        println!("    {:<16} {desc}", keys);
     }
 }
 
-fn print_dry_run(spec: &QemuLaunchSpec) {
+/// Render a copy-pasteable shell preview of the QEMU command for a given launch spec.
+pub fn render_qemu_command(spec: &QemuLaunchSpec) -> (String, Vec<String>) {
     let (args, warnings) = build_qemu_args(spec);
-    for w in warnings {
-        println!("warning: {w}");
-    }
     let rendered = args
         .iter()
         .map(|arg| {
@@ -2002,255 +2421,271 @@ fn print_dry_run(spec: &QemuLaunchSpec) {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    println!("Dry run — QEMU command that would be executed:");
-    println!("qemu-system-x86_64 {rendered}");
+    (format!("qemu-system-x86_64 {rendered}"), warnings)
 }
 
-fn exec_qemu(spec: &QemuLaunchSpec) -> Result<()> {
+fn print_dry_run(spec: &QemuLaunchSpec) {
+    let (cmd, warnings) = render_qemu_command(spec);
+    for w in warnings {
+        println!("warning: {w}");
+    }
+    println!("Dry run — QEMU command that would be executed:");
+    println!("{cmd}");
+}
+
+/// Send a single QMP command to a running `kanso-try` QEMU instance on loopback TCP.
+pub fn send_qmp_command(qmp_port: u16, command_json: &str) -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    let addr = format!("127.0.0.1:{qmp_port}")
+        .to_socket_addrs()?
+        .next()
+        .context("invalid QMP loopback address")?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .with_context(|| format!("failed to connect to QMP on 127.0.0.1:{qmp_port}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    let _ = reader.read_line(&mut line)?;
+    stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n")?;
+    line.clear();
+    let _ = reader.read_line(&mut line)?;
+    stream.write_all(format!("{command_json}\n").as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn wait_for_tcp_port(
+    port: u16,
+    timeout: Duration,
+    child: &mut std::process::Child,
+) -> Result<bool> {
+    let addr = format!("127.0.0.1:{port}")
+        .to_socket_addrs()?
+        .next()
+        .context("invalid loopback address")?;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            bail!("QEMU exited early with status {:?}", status.code());
+        }
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    Ok(false)
+}
+
+fn stop_qemu_gracefully(qemu: &mut std::process::Child, qmp_port: Option<u16>) {
+    if qemu.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    if let Some(port) = qmp_port {
+        let _ = send_qmp_command(port, "{\"execute\":\"system_powerdown\"}");
+    }
+    let shutdown_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < shutdown_deadline {
+        if qemu.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    let _ = qemu.kill();
+    let _ = qemu.wait();
+}
+
+pub fn exec_qemu_with_hook<F>(spec: &QemuLaunchSpec, on_started: F) -> Result<()>
+where
+    F: FnOnce(u32, Option<u16>),
+{
+    let qemu_bin = find_qemu_tool("qemu-system-x86_64")
+        .context("QEMU (qemu-system-x86_64) was not found. Install QEMU and try again.")?;
     let (args, warnings) = build_qemu_args(spec);
     for w in warnings {
         println!("Note: {w}");
     }
 
-    let status = Command::new("qemu-system-x86_64")
+    let mut qemu = Command::new(&qemu_bin)
         .args(&args)
-        .stdin(Stdio::inherit())
+        .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .status()
+        .spawn()
         .context("failed to launch qemu-system-x86_64")?;
 
-    if !status.success() {
-        if cfg!(target_os = "windows") {
-            eprintln!("Hint: If acceleration failed on Windows, enable \"Windows Hypervisor Platform\" in Windows Features and reboot.");
-        } else if cfg!(target_os = "linux") {
-            eprintln!("Hint: If the QEMU GTK display is unavailable, install `qemu-desktop` (Arch), `qemu-system-gui` (Debian/Ubuntu), or `qemu-ui-gtk` (Fedora).");
+    let qemu_pid = qemu.id();
+    on_started(qemu_pid, spec.qmp_port);
+
+    if spec.viewer == ResolvedViewer::Spice {
+        let port = spec.spice_port.unwrap_or(5930);
+        if !wait_for_tcp_port(port, Duration::from_secs(8), &mut qemu)? {
+            let _ = qemu.kill();
+            let _ = qemu.wait();
+            bail!("timed out waiting for SPICE server on 127.0.0.1:{port}");
         }
-        bail!("Kanso OS VM exited with status {:?}", status.code());
-    }
-    Ok(())
-}
 
-fn run_list(paths: &TryPaths, json: bool) -> Result<()> {
-    let vms = list_saved_vms(paths);
-    let isos = discover_isos(paths);
-    let output = TryListOutput {
-        vms,
-        isos,
-        iso_cache_dir: paths.iso_dir().display().to_string(),
-    };
+        let mut viewer_args = vec!["--title".to_string(), spec.title.clone()];
+        if spec.fullscreen {
+            viewer_args.push("--full-screen".to_string());
+        }
+        viewer_args.push(format!("spice://127.0.0.1:{port}"));
 
-    if json {
-        return print_json(&output);
-    }
+        let mut viewer = Command::new("remote-viewer")
+            .args(&viewer_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .context("failed to launch remote-viewer")?;
 
-    println!("Saved Kanso OS VMs:");
-    if output.vms.is_empty() {
-        println!("  (none — run `kanso-try` to try live or install one)");
-    } else {
-        for item in &output.vms {
-            let state = if item.vm.installed {
-                "installed"
-            } else {
-                "installer pending"
-            };
-            println!(
-                "  - {} [{}] — {} used of {} GB ({} MB RAM, {} CPUs, {})",
-                item.vm.name,
-                state,
-                format_bytes(item.actual_disk_bytes),
-                item.vm.disk_gb,
-                item.vm.ram_mb,
-                item.vm.cpus,
-                item.vm.resolution
+        let viewer_status = viewer
+            .wait()
+            .context("failed waiting for remote-viewer window")?;
+        stop_qemu_gracefully(&mut qemu, spec.qmp_port);
+        if !viewer_status.success() {
+            bail!(
+                "remote-viewer exited with status {:?}",
+                viewer_status.code()
             );
         }
-    }
-
-    println!();
-    println!("Discovered Kanso OS ISOs:");
-    if output.isos.is_empty() {
-        println!(
-            "  (none in {} or {})",
-            paths.downloads_dir.display(),
-            paths.iso_dir().display()
-        );
-    } else {
-        for iso in &output.isos {
-            let verified = if iso.has_sha256_sidecar {
-                " [verified]"
-            } else {
-                ""
-            };
-            println!(
-                "  - {} ({}) — {}{}",
-                iso.path.display(),
-                format_bytes(iso.size_bytes),
-                iso.source_label,
-                verified
-            );
-        }
-    }
-
-    Ok(())
-}
-
-fn run_reset(paths: &TryPaths, args: &ResetArgs, json: bool) -> Result<()> {
-    let saved = list_saved_vms(paths);
-    if saved.is_empty() {
-        if json {
-            return print_json(&serde_json::json!({ "removed": [] }));
-        }
-        println!("No saved Kanso OS VMs to reset.");
         return Ok(());
     }
 
-    let targets: Vec<SavedVmSummary> = if args.all {
-        saved
-    } else if let Some(ref name) = args.name {
-        let clean = validate_name(name)?;
-        match saved.into_iter().find(|s| s.vm.name == clean) {
-            Some(found) => vec![found],
-            None => bail!("no saved VM named `{clean}` (run `kanso-try list` to see saved VMs)"),
-        }
-    } else if args.yes || json {
-        bail!("specify a VM name or `--all` when running non-interactively");
-    } else {
-        println!("Which saved VM should be deleted?");
-        for (idx, item) in saved.iter().enumerate() {
-            println!(
-                "  [{}] {} ({} used of {} GB)",
-                idx + 1,
-                item.vm.name,
-                format_bytes(item.actual_disk_bytes),
-                item.vm.disk_gb
-            );
-        }
-        let choice = prompt_line("VM number (or blank to cancel): ")?;
-        if choice.is_empty() {
-            println!("Reset cancelled.");
-            return Ok(());
-        }
-        let idx: usize = choice
-            .parse()
-            .ok()
-            .filter(|&n| n >= 1 && n <= saved.len())
-            .context("invalid selection")?;
-        vec![saved[idx - 1].clone()]
-    };
-
-    if !args.yes && !json {
-        println!("This will permanently delete:");
-        for item in &targets {
-            println!(
-                "  - {} ({})",
-                item.vm.name,
-                paths.vm_dir(&item.vm.name).display()
-            );
-        }
-        if !prompt_yes_no("Proceed with deleting the selected VM(s)?", false)? {
-            println!("Reset cancelled.");
-            return Ok(());
-        }
-    }
-
-    let mut removed = Vec::new();
-    for item in targets {
-        let dir = paths.vm_dir(&item.vm.name);
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
-        if !json {
-            println!("Deleted VM `{}`.", item.vm.name);
-        }
-        removed.push(item.vm.name);
-    }
-
-    if json {
-        return print_json(&serde_json::json!({ "removed": removed }));
+    let status = qemu.wait().context("failed waiting for QEMU window")?;
+    if !status.success() {
+        bail!("QEMU exited with status {:?}", status.code());
     }
     Ok(())
 }
+
+/// Remove `bin_dir` from the Windows User `Path` environment variable if present.
+#[cfg(target_os = "windows")]
+fn remove_from_windows_user_path(bin_dir: &Path) -> bool {
+    if !command_exists("powershell") {
+        return false;
+    }
+    let dir_str = bin_dir.display().to_string();
+    let script = r#"
+$target = $env:KANSO_UNINSTALL_DIR.TrimEnd('\')
+$current = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (-not $current) { exit 2 }
+$parts = $current.Split(';', [System.StringSplitOptions]::RemoveEmptyEntries)
+$filtered = $parts | Where-Object { $_.TrimEnd('\').ToLowerInvariant() -ne $target.ToLowerInvariant() }
+if ($filtered.Count -eq $parts.Count) { exit 2 }
+[Environment]::SetEnvironmentVariable('Path', ($filtered -join ';'), 'User')
+exit 0
+"#;
+    Command::new("powershell")
+        .env("KANSO_UNINSTALL_DIR", dir_str)
+        .args(["-NoProfile", "-Command", script])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn remove_from_windows_user_path(_bin_dir: &Path) -> bool {
+    false
+}
+
+/// On Windows, running `.exe` binaries cannot be unlinked in place; schedule a tiny self-delete
+/// command that removes the binary and its empty parent directory right after exit.
+#[cfg(target_os = "windows")]
+fn schedule_windows_self_delete(bin_path: &Path) {
+    let exe = bin_path.display().to_string().replace('"', "");
+    let parent = bin_path
+        .parent()
+        .map(|p| p.display().to_string().replace('"', ""))
+        .unwrap_or_default();
+    let cmd = if parent.is_empty() {
+        format!("ping 127.0.0.1 -n 3 > NUL & del /F /Q \"{exe}\"")
+    } else {
+        format!("ping 127.0.0.1 -n 3 > NUL & del /F /Q \"{exe}\" & rmdir \"{parent}\" 2>NUL")
+    };
+    let _ = Command::new("cmd")
+        .args(["/C", &cmd])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn schedule_windows_self_delete(_bin_path: &Path) {}
 
 pub fn uninstall_with_paths(
     paths: &TryPaths,
     args: &TryUninstallArgs,
     json: bool,
     interactive: bool,
+    use_gui_elevation: bool,
 ) -> Result<TryUninstallSummary> {
-    let saved_vms = list_saved_vms(paths);
+    let state = TryState::load(paths);
     let cached_isos = discover_isos_in_dirs(&[(paths.iso_dir(), "kanso-try cache")]);
     let iso_bytes: u64 = cached_isos.iter().map(|i| i.size_bytes).sum();
     let installed_bin = paths.installed_bin();
+    let tracked_removal = detect_tracked_tool_removal_plan(&state);
 
     if interactive && !args.yes && !args.dry_run && !json {
-        println!("This will remove Kanso OS Try (`kanso-try`) data from your system:");
-        for item in &saved_vms {
+        println!("This will cleanly remove kanso-try from your system:");
+        if !cached_isos.is_empty() && !args.keep_iso {
             println!(
-                "  - VM `{}` ({})",
-                item.vm.name,
-                format_bytes(item.actual_disk_bytes)
-            );
-        }
-        if paths.config_dir.exists() {
-            println!("  - {}", paths.config_dir.display());
-        }
-        if paths.vms_dir().exists() {
-            println!("  - {}", paths.vms_dir().display());
-        }
-        if installed_bin.exists() {
-            println!("  - {}", installed_bin.display());
-        }
-        if !cached_isos.is_empty() {
-            println!(
-                "  - Optional: {} downloaded ISO file(s) ({}) in {}",
-                cached_isos.len(),
+                "  - Cached Kanso OS ISO ({}) in {}",
                 format_bytes(iso_bytes),
                 paths.iso_dir().display()
             );
         }
-        if !prompt_yes_no("Proceed with uninstalling kanso-try?", false)? {
+        if paths.cache_dir.exists() {
+            println!("  - {}", paths.cache_dir.display());
+        }
+        if paths.config_dir.exists() {
+            println!("  - {}", paths.config_dir.display());
+        }
+        if installed_bin.exists() {
+            println!("  - {}", installed_bin.display());
+        }
+        if cfg!(windows) {
+            println!("  - User PATH entry ({})", paths.bin_dir.display());
+        }
+        if !prompt_yes_no("Proceed with uninstalling kanso-try?", true)? {
             println!("Uninstall cancelled.");
             return Ok(TryUninstallSummary {
                 dry_run: args.dry_run,
-                removed_vms: Vec::new(),
                 removed_isos: Vec::new(),
                 kept_isos: Vec::new(),
                 removed_paths: Vec::new(),
-                qemu_uninstall_attempted: false,
+                path_cleaned: false,
+                deps_uninstall_attempted: false,
                 actions: Vec::new(),
                 saved_log: None,
             });
         }
     }
 
-    let remove_isos = if cached_isos.is_empty() {
+    let remove_isos = if cached_isos.is_empty() || args.keep_iso {
         false
-    } else if args.remove_iso {
+    } else if args.remove_iso || args.yes || !interactive || args.dry_run {
         true
-    } else if args.keep_iso || args.dry_run {
-        // Under --dry-run without --keep-iso, show ISOs as would-be-removed only when opted in;
-        // otherwise explicitly report them in kept_isos / optional line.
-        false
-    } else if interactive && !args.yes && !json {
+    } else {
         prompt_yes_no(
             &format!(
-                "Also delete downloaded Kanso OS ISO file(s) ({})?",
+                "Remove cached Kanso OS ISO ({}) to free disk space?",
                 format_bytes(iso_bytes)
             ),
-            false,
+            true,
         )?
-    } else {
-        false
     };
 
     let mut summary = TryUninstallSummary {
         dry_run: args.dry_run,
-        removed_vms: Vec::new(),
         removed_isos: Vec::new(),
         kept_isos: Vec::new(),
         removed_paths: Vec::new(),
-        qemu_uninstall_attempted: false,
+        path_cleaned: false,
+        deps_uninstall_attempted: false,
         actions: Vec::new(),
         saved_log: None,
     };
@@ -2261,71 +2696,93 @@ pub fn uninstall_with_paths(
         "removed"
     };
 
-    // 1. Saved persistent VMs
-    for item in saved_vms {
-        let dir = paths.vm_dir(&item.vm.name);
-        if dir.exists() {
-            if !args.dry_run {
-                let _ = fs::remove_dir_all(&dir);
+    // 1. Optional removal of tools that kanso-try installed (runs before deleting state.json)
+    let dep_plan: Option<InstallPlan> = if args.keep_deps {
+        None
+    } else if let Some(plan) = tracked_removal {
+        Some(plan)
+    } else if args.remove_deps {
+        // Explicit CLI `--remove-deps` fallback even if QEMU predated kanso-try.
+        detect_qemu_removal_plan().map(|p| {
+            let (program, rest) = p
+                .command
+                .split_first()
+                .map(|(h, t)| (h.clone(), t.to_vec()))
+                .unwrap_or_default();
+            InstallPlan {
+                label: p.label.to_string(),
+                display_command: p.command.join(" "),
+                program,
+                args: rest,
             }
+        })
+    } else {
+        None
+    };
+
+    if let Some(plan) = dep_plan {
+        let should_remove = if args.dry_run {
+            false
+        } else if args.remove_deps {
+            true
+        } else if !interactive || args.yes || json {
+            false
+        } else {
+            println!();
+            println!("kanso-try installed {} on this PC:", plan.label);
+            println!("  {}", plan.display_command);
+            prompt_yes_no(&format!("Also remove {}?", plan.label), false)?
+        };
+
+        if should_remove {
+            summary.deps_uninstall_attempted = true;
             record_uninstall_action(
                 &mut summary.actions,
-                format!("{prefix} VM {} ({})", item.vm.name, dir.display()),
+                format!("uninstalled {} ({})", plan.label, plan.display_command),
                 json,
             );
-            summary.removed_vms.push(item.vm.name);
-            summary.removed_paths.push(dir.display().to_string());
+            let (prog, cmd_args) = if use_gui_elevation {
+                gui_install_command(&plan)
+            } else {
+                (plan.program.clone(), plan.args.clone())
+            };
+            let _ = Command::new(&prog)
+                .args(&cmd_args)
+                .stdin(if use_gui_elevation {
+                    Stdio::null()
+                } else {
+                    Stdio::inherit()
+                })
+                .stdout(if use_gui_elevation {
+                    Stdio::null()
+                } else {
+                    Stdio::inherit()
+                })
+                .stderr(if use_gui_elevation {
+                    Stdio::null()
+                } else {
+                    Stdio::inherit()
+                })
+                .status();
         }
     }
 
-    // 2. Remove remaining vms/ dir, config dir, and non-iso cache entries
-    for p in [paths.vms_dir(), paths.config_dir.clone()] {
-        if !p.exists() {
-            continue;
-        }
-        let kind = if p.is_dir() { "dir" } else { "file" };
+    // 2. Remove config directory
+    if paths.config_dir.exists() {
         if !args.dry_run {
-            if p.is_dir() {
-                let _ = fs::remove_dir_all(&p);
-            } else {
-                let _ = fs::remove_file(&p);
-            }
+            let _ = fs::remove_dir_all(&paths.config_dir);
         }
         record_uninstall_action(
             &mut summary.actions,
-            format!("{prefix} {kind} {}", p.display()),
+            format!("{prefix} dir {}", paths.config_dir.display()),
             json,
         );
-        summary.removed_paths.push(p.display().to_string());
+        summary
+            .removed_paths
+            .push(paths.config_dir.display().to_string());
     }
 
-    // Remove any leftover cache entries except iso/ (handled explicitly below).
-    if let Ok(entries) = fs::read_dir(&paths.cache_dir) {
-        let iso_dir = paths.iso_dir();
-        let vms_dir = paths.vms_dir();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p == iso_dir || p == vms_dir {
-                continue;
-            }
-            let kind = if p.is_dir() { "dir" } else { "file" };
-            if !args.dry_run {
-                if p.is_dir() {
-                    let _ = fs::remove_dir_all(&p);
-                } else {
-                    let _ = fs::remove_file(&p);
-                }
-            }
-            record_uninstall_action(
-                &mut summary.actions,
-                format!("{prefix} {kind} {}", p.display()),
-                json,
-            );
-            summary.removed_paths.push(p.display().to_string());
-        }
-    }
-
-    // 3. Downloaded ISOs (optional)
+    // 3. Cached ISOs
     if remove_isos {
         for iso in &cached_isos {
             if !args.dry_run {
@@ -2343,18 +2800,6 @@ pub fn uninstall_with_paths(
             summary.removed_isos.push(iso.path.display().to_string());
             summary.removed_paths.push(iso.path.display().to_string());
         }
-        let iso_dir = paths.iso_dir();
-        if iso_dir.exists() {
-            if !args.dry_run {
-                let _ = fs::remove_dir_all(&iso_dir);
-            }
-            record_uninstall_action(
-                &mut summary.actions,
-                format!("{prefix} dir {}", iso_dir.display()),
-                json,
-            );
-            summary.removed_paths.push(iso_dir.display().to_string());
-        }
     } else {
         for iso in &cached_isos {
             record_uninstall_action(
@@ -2366,7 +2811,7 @@ pub fn uninstall_with_paths(
         }
     }
 
-    // Remove cache_dir itself when removing ISOs or when no ISOs remain.
+    // 4. Cache directory (remove entirely when removing ISOs or when no ISOs remain)
     if paths.cache_dir.exists() && (remove_isos || cached_isos.is_empty()) {
         if !args.dry_run {
             let _ = fs::remove_dir_all(&paths.cache_dir);
@@ -2381,10 +2826,20 @@ pub fn uninstall_with_paths(
             .push(paths.cache_dir.display().to_string());
     }
 
-    // 4. Installed binary
+    // 5. Windows User PATH cleanup
+    if cfg!(windows) && !args.dry_run && remove_from_windows_user_path(&paths.bin_dir) {
+        summary.path_cleaned = true;
+        record_uninstall_action(
+            &mut summary.actions,
+            format!("removed {} from User PATH", paths.bin_dir.display()),
+            json,
+        );
+    }
+
+    // 6. Installed binary
     if installed_bin.exists() {
-        if !args.dry_run {
-            let _ = fs::remove_file(&installed_bin);
+        if !args.dry_run && fs::remove_file(&installed_bin).is_err() {
+            schedule_windows_self_delete(&installed_bin);
         }
         record_uninstall_action(
             &mut summary.actions,
@@ -2396,91 +2851,24 @@ pub fn uninstall_with_paths(
             .push(installed_bin.display().to_string());
     }
 
-    // 5. Optional QEMU removal prompt — offered even if QEMU was already present before kanso-try.
-    if let Some(qemu_plan) = detect_qemu_removal_plan() {
-        if !args.keep_deps && !args.dry_run {
-            let should_remove = if args.remove_deps {
-                true
-            } else if !interactive || args.yes || json {
-                false
-            } else {
-                println!();
-                println!(
-                    "Detected {} on your system (whether installed for kanso-try or already present beforehand):",
-                    qemu_plan.label
-                );
-                println!("  {}", qemu_plan.command.join(" "));
-                prompt_yes_no(
-                    "Do you also want to uninstall QEMU from your system?",
-                    false,
-                )?
-            };
-
-            if should_remove {
-                summary.qemu_uninstall_attempted = true;
-                let cmd_line = qemu_plan.command.join(" ");
-                record_uninstall_action(
-                    &mut summary.actions,
-                    format!(
-                        "ran dependency uninstall ({}): {}",
-                        qemu_plan.label, cmd_line
-                    ),
-                    json,
-                );
-                if let Some((prog, rest)) = qemu_plan.command.split_first() {
-                    let _ = Command::new(prog)
-                        .args(rest)
-                        .stdin(Stdio::inherit())
-                        .stdout(Stdio::inherit())
-                        .stderr(Stdio::inherit())
-                        .status();
-                }
-            }
-        }
-    }
-
-    // 6. Optional uninstall log export
+    // 7. Optional uninstall audit log
     if let Some(ref log_path) = args.save_log {
         write_audit_log("kanso-try", log_path, summary.dry_run, &summary.actions)?;
         summary.saved_log = Some(log_path.display().to_string());
-    } else if interactive && !args.dry_run && !args.yes && !json && !summary.actions.is_empty() {
-        println!();
-        if prompt_yes_no("Save the uninstall log to a file?", false)? {
-            let default_log = dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("kanso-try-uninstall.log");
-            let entered = prompt_line(&format!("Log file path [{}]: ", default_log.display()))?;
-            let dest = if entered.is_empty() {
-                default_log
-            } else {
-                expand_tilde(&entered)
-            };
-            write_audit_log("kanso-try", &dest, summary.dry_run, &summary.actions)?;
-            println!("Saved uninstall log to {}", dest.display());
-            summary.saved_log = Some(dest.display().to_string());
-        }
     }
 
     Ok(summary)
 }
 
 fn run_uninstall(paths: &TryPaths, args: &TryUninstallArgs, json: bool) -> Result<()> {
-    let summary = uninstall_with_paths(paths, args, json, !json)?;
+    let summary = uninstall_with_paths(paths, args, json, !json, false)?;
     if json {
         return print_json(&summary);
     }
-
     if args.dry_run {
         println!("Dry run complete. No files were removed.");
     } else if !summary.actions.is_empty() {
         println!("kanso-try has been cleanly uninstalled.");
-        let installed_bin = paths.installed_bin();
-        if cfg!(windows) && installed_bin.exists() {
-            println!(
-                "Note: Windows locks running executables. Delete {} manually after this command exits.",
-                installed_bin.display()
-            );
-        }
     }
     Ok(())
 }
@@ -2496,28 +2884,31 @@ fn record_uninstall_action(actions: &mut Vec<String>, entry: String, json: bool)
 mod tests {
     use super::*;
 
-    fn sample_spec(os: &str, arch: &str, kvm: bool) -> QemuLaunchSpec {
+    fn sample_spec(os: &str, arch: &str, kvm: bool, viewer: ResolvedViewer) -> QemuLaunchSpec {
         QemuLaunchSpec {
             os: os.to_string(),
             arch: arch.to_string(),
             kvm_available: kvm,
-            title: "Kanso OS (Live)".to_string(),
+            title: "Kanso OS Live".to_string(),
             cpus: 4,
             ram_mb: 4096,
             width: 1440,
             height: 900,
             ovmf_code: PathBuf::from("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
             ovmf_vars: PathBuf::from("/tmp/OVMF_VARS.fd"),
-            disk_path: None,
-            iso_path: Some(PathBuf::from("/tmp/kanso-os-0.1.0-beta.2-x86_64.iso")),
-            boot_iso_first: true,
+            iso_path: PathBuf::from("/tmp/kanso-os-0.1.0-beta.2-x86_64.iso"),
             fullscreen: false,
+            viewer,
+            spice_port: None,
+            cidata_iso_path: Some(PathBuf::from("/tmp/cidata.iso")),
+            qmp_port: None,
         }
     }
 
     #[test]
-    fn qemu_args_have_seamless_mouse_safe_gpu_and_audio() {
-        let (args, warnings) = build_qemu_args(&sample_spec("linux", "x86_64", true));
+    fn qemu_args_keep_i915_safety_visual_menubar_and_try_live_cidata() {
+        let (args, warnings) =
+            build_qemu_args(&sample_spec("linux", "x86_64", true, ResolvedViewer::Gtk));
         assert!(warnings.is_empty());
 
         // Hardware acceleration on Linux KVM
@@ -2525,304 +2916,237 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-machine", "q35,accel=kvm"]));
         assert!(args.windows(2).any(|w| w == ["-cpu", "host"]));
 
+        // Memory ballooning enabled
+        assert!(args.windows(2).any(|w| w == ["-device", "virtio-balloon"]));
+
         // Seamless pointer + USB keyboard
         assert!(args.windows(2).any(|w| w == ["-device", "usb-ehci"]));
         assert!(args.windows(2).any(|w| w == ["-device", "usb-tablet"]));
         assert!(args.windows(2).any(|w| w == ["-device", "usb-kbd"]));
 
-        // Crisp native aspect ratio & Intel i915-safe graphics (NEVER virtio-vga-gl or gtk,gl=on)
+        // Intel i915-safe graphics (NEVER virtio-vga-gl or gtk,gl=on) + visible menubar
         assert!(args
             .windows(2)
             .any(|w| w == ["-device", "virtio-vga,edid=on,xres=1440,yres=900"]));
         assert!(args.windows(2).any(|w| w == ["-vga", "none"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["-display", "gtk,gl=off,zoom-to-fit=on"]));
+        assert!(args.windows(2).any(|w| {
+            w == [
+                "-display",
+                "gtk,gl=off,grab-on-hover=on,zoom-to-fit=off,show-menubar=on",
+            ]
+        }));
         assert!(!args.iter().any(|a| a.contains("virtio-vga-gl")));
-        assert!(!args.iter().any(|a| a.contains("gtk,gl=on")));
         assert!(!args.iter().any(|a| a.contains("gl=on")));
 
-        // Fullscreen flag on Linux sets full-screen=on on GTK display
-        let mut fs_spec = sample_spec("linux", "x86_64", true);
-        fs_spec.fullscreen = true;
-        let (fs_args, _) = build_qemu_args(&fs_spec);
-        assert!(fs_args
+        // Try-live CIDATA CD-ROM attached on ide-cd
+        assert!(args
             .windows(2)
-            .any(|w| w == ["-display", "gtk,gl=off,zoom-to-fit=on,full-screen=on"]));
+            .any(|w| w == ["-device", "ide-cd,drive=cidata"]));
 
-        // Working audio
+        // Audio + NAT networking
         assert!(args.windows(2).any(|w| w == ["-device", "ich9-intel-hda"]));
-        assert!(args.windows(2).any(|w| w == ["-device", "hda-duplex"]));
-
-        // Live mode uses zero disk drive
-        assert!(!args.iter().any(|a| a.contains("format=qcow2")));
-        assert!(args.windows(2).any(|w| w == ["-boot", "order=d"]));
+        assert!(args.windows(2).any(|w| w == ["-netdev", "user,id=net0"]));
     }
 
     #[test]
-    fn qemu_args_windows_whpx_and_macos_presets() {
-        let (win_args, win_warn) = build_qemu_args(&sample_spec("windows", "x86_64", false));
+    fn qemu_args_configure_spice_vdagent_and_fullscreen() {
+        let mut spec = sample_spec("linux", "x86_64", true, ResolvedViewer::Spice);
+        spec.spice_port = Some(5932);
+        spec.fullscreen = true;
+        let (args, _) = build_qemu_args(&spec);
+        assert!(args.iter().any(|a| a.contains("port=5932,addr=127.0.0.1")));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-chardev", "spicevmc,id=vdagent,name=vdagent"]));
+        assert!(args.windows(2).any(|w| w == ["-display", "none"]));
+    }
+
+    #[test]
+    fn viewer_selection_prefers_top_bar_viewer_per_platform() {
+        // Linux: SPICE -> GTK -> SDL
+        assert_eq!(
+            resolve_viewer_mode("linux", ViewerMode::Auto, true, true, true, false).unwrap(),
+            ResolvedViewer::Spice
+        );
+        assert_eq!(
+            resolve_viewer_mode("linux", ViewerMode::Auto, false, true, true, false).unwrap(),
+            ResolvedViewer::Gtk
+        );
+        assert_eq!(
+            resolve_viewer_mode("linux", ViewerMode::Auto, false, false, false, false).unwrap(),
+            ResolvedViewer::Sdl
+        );
+
+        // Windows: GTK (with visual Machine/View bar) -> SDL fallback
+        assert_eq!(
+            resolve_viewer_mode("windows", ViewerMode::Auto, false, false, true, false).unwrap(),
+            ResolvedViewer::Gtk
+        );
+        assert_eq!(
+            resolve_viewer_mode("windows", ViewerMode::Auto, false, false, false, false).unwrap(),
+            ResolvedViewer::Sdl
+        );
+
+        // macOS: Cocoa (native menu bar) -> SDL fallback
+        assert_eq!(
+            resolve_viewer_mode("macos", ViewerMode::Auto, false, false, false, true).unwrap(),
+            ResolvedViewer::Cocoa
+        );
+        assert_eq!(
+            resolve_viewer_mode("macos", ViewerMode::Auto, false, false, false, false).unwrap(),
+            ResolvedViewer::Sdl
+        );
+    }
+
+    #[test]
+    fn accel_presets_match_host_platforms() {
+        let (win_args, win_warn) = build_qemu_args(&sample_spec(
+            "windows",
+            "x86_64",
+            false,
+            ResolvedViewer::Gtk,
+        ));
         assert!(win_warn.is_empty());
         assert!(win_args
             .windows(2)
             .any(|w| w == ["-machine", "q35,accel=whpx"]));
-        assert!(win_args
-            .windows(2)
-            .any(|w| w == ["-cpu", "max,l3-cache=off"]));
-        assert!(win_args.windows(2).any(|w| w == ["-display", "sdl"]));
-        assert!(!win_args.iter().any(|a| a.contains("virtio-vga-gl")));
+        assert!(win_args.windows(2).any(|w| {
+            w == [
+                "-display",
+                "gtk,gl=off,grab-on-hover=on,zoom-to-fit=off,show-menubar=on",
+            ]
+        }));
 
-        let mut win_fs = sample_spec("windows", "x86_64", false);
-        win_fs.fullscreen = true;
-        let (win_fs_args, _) = build_qemu_args(&win_fs);
-        assert!(win_fs_args.contains(&"-full-screen".to_string()));
-
-        let (intel_mac, intel_warn) = build_qemu_args(&sample_spec("macos", "x86_64", false));
-        assert!(intel_warn.is_empty());
-        assert!(intel_mac
+        let (mac_x86, mac_x86_warn) = build_qemu_args(&sample_spec(
+            "macos",
+            "x86_64",
+            false,
+            ResolvedViewer::Cocoa,
+        ));
+        assert!(mac_x86_warn.is_empty());
+        assert!(mac_x86
             .windows(2)
             .any(|w| w == ["-machine", "q35,accel=hvf"]));
+        assert!(mac_x86.windows(2).any(|w| w == ["-display", "cocoa"]));
 
-        let (arm_mac, arm_warn) = build_qemu_args(&sample_spec("macos", "aarch64", false));
-        assert!(!arm_warn.is_empty());
-        assert!(arm_warn[0].contains("Apple Silicon"));
-        assert!(arm_mac
+        let (mac_arm, mac_arm_warn) = build_qemu_args(&sample_spec(
+            "macos",
+            "aarch64",
+            false,
+            ResolvedViewer::Cocoa,
+        ));
+        assert!(!mac_arm_warn.is_empty());
+        assert!(mac_arm
             .windows(2)
             .any(|w| w == ["-machine", "q35,accel=tcg"]));
     }
 
     #[test]
-    fn qemu_args_persistent_install_and_relaunch() {
-        let mut install_spec = sample_spec("linux", "x86_64", true);
-        install_spec.disk_path = Some(PathBuf::from("/tmp/kanso-os/disk.qcow2"));
-        install_spec.boot_iso_first = false;
-        let (install_args, _) = build_qemu_args(&install_spec);
-        assert!(install_args
-            .windows(2)
-            .any(|w| w == ["-boot", "order=cd,menu=on"]));
-        assert!(install_args
-            .iter()
-            .any(|a| a.contains("format=qcow2,discard=unmap")));
-        assert!(install_args.contains(&"-cdrom".to_string()));
-
-        install_spec.iso_path = None;
-        let (relaunch_args, _) = build_qemu_args(&install_spec);
-        assert!(relaunch_args
-            .windows(2)
-            .any(|w| w == ["-boot", "order=c,menu=on"]));
-        assert!(!relaunch_args.contains(&"-cdrom".to_string()));
-    }
-
-    #[test]
-    fn discovers_and_deduplicates_kanso_isos() {
-        let tmp = tempfile::tempdir().unwrap();
-        let downloads = tmp.path().join("Downloads");
-        let cache = tmp.path().join("iso");
-        fs::create_dir_all(&downloads).unwrap();
-        fs::create_dir_all(&cache).unwrap();
-
-        let iso1 = downloads.join("kanso-os-0.1.0-beta.1-x86_64.iso");
-        let iso2 = cache.join("kanso-os-0.1.0-beta.2-x86_64.iso");
-        let unrelated = downloads.join("ubuntu-24.04.iso");
-        fs::write(&iso1, b"beta1").unwrap();
-        fs::write(&iso2, b"beta2").unwrap();
-        fs::write(sidecar_sha256_path(&iso2), b"abc").unwrap();
-        fs::write(&unrelated, b"other").unwrap();
-
-        let found = discover_isos_in_dirs(&[
-            (downloads.clone(), "Downloads"),
-            (downloads, "Downloads-dup"),
-            (cache, "kanso-try cache"),
-        ]);
-
-        assert_eq!(found.len(), 2);
-        let names: HashSet<&str> = found.iter().map(|i| i.file_name.as_str()).collect();
-        assert!(names.contains("kanso-os-0.1.0-beta.1-x86_64.iso"));
-        assert!(names.contains("kanso-os-0.1.0-beta.2-x86_64.iso"));
-        let beta2 = found
-            .iter()
-            .find(|i| i.file_name.contains("beta.2"))
-            .unwrap();
-        assert!(beta2.has_sha256_sidecar);
+    fn recommended_resources_balance_host_headroom() {
+        assert_eq!(recommended_try_ram_mb(Some(4_096)), 2048);
+        assert_eq!(recommended_try_ram_mb(Some(8_192)), 4096);
+        assert_eq!(recommended_try_ram_mb(Some(16_384)), 4096);
+        assert_eq!(recommended_try_ram_mb(Some(32_768)), 6144);
+        assert_eq!(recommended_try_cpus(2), 2);
+        assert_eq!(recommended_try_cpus(8), 4);
+        assert_eq!(recommended_try_cpus(16), 4);
     }
 
     #[test]
     fn parses_pages_release_js_and_github_releases() {
         let js = r#"
-window.kansoRelease = {
-  url: new URL("/download/kanso-os-0.1.0-beta.1-x86_64.iso", location.href).href,
-  sha256: "8b590f391fed4ae3457ca14eb4c6aa0a48d987d087ba74c448b635b9eb0e5b24",
-  version: "0.1.0-beta.1",
-  size: "5.44 GB",
+const LATEST = {
+  version: "0.1.0-beta.2",
+  url: "/downloads/kanso-os-0.1.0-beta.2-x86_64.iso",
+  sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  size: "1.9 GB"
 };
 "#;
-        let parsed = parse_pages_release_js(js, PAGES_ORIGIN).unwrap();
+        let rel = parse_pages_release_js(js, PAGES_ORIGIN).unwrap();
+        assert_eq!(rel.version, "0.1.0-beta.2");
         assert_eq!(
-            parsed.iso_url,
-            "https://kanso-os.pages.dev/download/kanso-os-0.1.0-beta.1-x86_64.iso"
+            rel.iso_url,
+            "https://kanso-os.pages.dev/downloads/kanso-os-0.1.0-beta.2-x86_64.iso"
         );
-        assert_eq!(
-            parsed.sha256.as_deref(),
-            Some("8b590f391fed4ae3457ca14eb4c6aa0a48d987d087ba74c448b635b9eb0e5b24")
-        );
-        assert_eq!(parsed.version, "0.1.0-beta.1");
-        assert_eq!(parsed.size_label.as_deref(), Some("5.44 GB"));
+        assert_eq!(rel.size_label.as_deref(), Some("1.9 GB"));
 
-        let gh = serde_json::json!([
-            {
-                "tag_name": "v0.2.0",
-                "draft": false,
-                "assets": [
-                    {
-                        "name": "kanso-os-0.2.0-x86_64.iso",
-                        "size": 5_000_000_000u64,
-                        "browser_download_url": "https://github.com/zennbuilds/kanso-os/releases/download/v0.2.0/kanso-os-0.2.0-x86_64.iso"
-                    },
-                    {
-                        "name": "kanso-os-0.2.0-x86_64.iso.sha256",
-                        "size": 96u64,
-                        "browser_download_url": "https://github.com/zennbuilds/kanso-os/releases/download/v0.2.0/kanso-os-0.2.0-x86_64.iso.sha256"
-                    }
-                ]
-            }
-        ])
-        .to_string();
-        let gh_rel = parse_github_releases_json(&gh).unwrap();
-        assert_eq!(gh_rel.version, "0.2.0");
-        assert_eq!(gh_rel.file_name, "kanso-os-0.2.0-x86_64.iso");
-        assert!(gh_rel.sha256_url.is_some());
-
-        // Release with only packages + .sha256 (no .iso asset) returns None so we fall back to pages.dev
-        let no_iso = serde_json::json!([
-            {
-                "tag_name": "v0.1.0-beta.2",
-                "draft": false,
-                "assets": [
-                    {
-                        "name": "kanso-os-0.1.0-beta.2-x86_64.iso.sha256",
-                        "browser_download_url": "https://github.com/zennbuilds/kanso-os/releases/download/v0.1.0-beta.2/kanso-os-0.1.0-beta.2-x86_64.iso.sha256"
-                    }
-                ]
-            }
-        ])
-        .to_string();
-        assert!(parse_github_releases_json(&no_iso).is_none());
+        let gh = r#"[
+          {
+            "tag_name": "v0.2.0",
+            "draft": false,
+            "assets": [
+              {"name": "kanso-os-0.2.0-x86_64.iso", "browser_download_url": "https://github.com/zennbuilds/kanso-os/releases/download/v0.2.0/kanso-os-0.2.0-x86_64.iso", "size": 2147483648},
+              {"name": "kanso-os-0.2.0-x86_64.iso.sha256", "browser_download_url": "https://github.com/zennbuilds/kanso-os/releases/download/v0.2.0/kanso-os-0.2.0-x86_64.iso.sha256"}
+            ]
+          }
+        ]"#;
+        let rel = parse_github_releases_json(gh).unwrap();
+        assert_eq!(rel.version, "0.2.0");
+        assert_eq!(rel.file_name, "kanso-os-0.2.0-x86_64.iso");
+        assert!(rel.sha256_url.is_some());
     }
 
     #[test]
-    fn parses_sha256_formats_and_validates_disk_sizes() {
-        let sum = "dab2fbc7b315fd1108bf4b9cb605693d2bd6affcb6bf9c61205020198e7f8c33";
-        let text = format!("{sum}  kanso-os-0.1.0-beta.2-x86_64.iso\n");
-        assert_eq!(
-            parse_sha256_text(&text, Some("kanso-os-0.1.0-beta.2-x86_64.iso")).as_deref(),
-            Some(sum)
-        );
-        assert_eq!(parse_sha256_text(sum, None).as_deref(), Some(sum));
-        assert!(parse_sha256_text("not-a-hash file.iso", None).is_none());
-
-        assert_eq!(validate_disk_gb(25).unwrap(), 25);
-        assert!(validate_disk_gb(5).is_err());
-        assert!(validate_disk_gb(1000).is_err());
-
-        assert_eq!(recommended_try_ram_mb(Some(32768)), 8192);
-        assert_eq!(recommended_try_ram_mb(Some(16384)), 6144);
-        assert_eq!(recommended_try_ram_mb(Some(8192)), 4096);
-        assert_eq!(recommended_try_ram_mb(Some(4096)), 2048);
-        assert_eq!(recommended_try_ram_mb(None), 4096);
-    }
-
-    #[test]
-    fn uninstall_dry_run_and_keep_iso() {
+    fn tracks_installed_tools_and_uninstalls_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = TryPaths {
-            config_dir: tmp.path().join("cfg"),
+            config_dir: tmp.path().join("config"),
             cache_dir: tmp.path().join("cache"),
             bin_dir: tmp.path().join("bin"),
-            downloads_dir: tmp.path().join("Downloads"),
+            downloads_dir: tmp.path().join("downloads"),
         };
-        fs::create_dir_all(&paths.config_dir).unwrap();
         fs::create_dir_all(paths.iso_dir()).unwrap();
-        fs::create_dir_all(paths.vm_dir("kanso-os")).unwrap();
         fs::create_dir_all(&paths.bin_dir).unwrap();
-
-        let iso = paths.iso_dir().join("kanso-os-0.1.0-beta.2-x86_64.iso");
-        fs::write(&iso, b"iso-bytes").unwrap();
+        let iso = paths.iso_dir().join("kanso-os-0.1.0-x86_64.iso");
+        fs::write(&iso, vec![0u8; 4096]).unwrap();
         fs::write(paths.installed_bin(), b"bin").unwrap();
-        let vm = SavedVm {
-            name: "kanso-os".into(),
-            disk_gb: 25,
-            ram_mb: 4096,
-            cpus: 4,
-            resolution: "1440x900".into(),
-            disk_path: paths.vm_dir("kanso-os").join("disk.qcow2"),
-            ovmf_vars_path: paths.vm_dir("kanso-os").join("OVMF_VARS.fd"),
-            installer_iso: Some(iso.clone()),
-            installed: true,
-            created_unix: 1,
-            last_launched_unix: 1,
-        };
-        fs::write(&vm.disk_path, b"disk").unwrap();
-        save_vm_meta(&paths, &vm).unwrap();
 
+        let state = TryState {
+            installed_qemu: false,
+            installed_virt_viewer: false,
+            installed_packages: Vec::new(),
+            keyboard: Some("de".into()),
+        };
+        state.save(&paths).unwrap();
+        assert_eq!(TryState::load(&paths).keyboard.as_deref(), Some("de"));
+        assert!(detect_tracked_tool_removal_plan(&state).is_none());
+
+        // Dry run keeps everything intact
         let dry = uninstall_with_paths(
             &paths,
             &TryUninstallArgs {
                 yes: true,
                 dry_run: true,
-                keep_iso: false,
-                remove_iso: false,
                 keep_deps: true,
-                remove_deps: false,
-                save_log: None,
+                ..Default::default()
             },
             true,
+            false,
             false,
         )
         .unwrap();
         assert!(dry.dry_run);
-        assert_eq!(dry.removed_vms, vec!["kanso-os"]);
-        assert_eq!(dry.kept_isos.len(), 1);
-        assert!(paths.vm_dir("kanso-os").exists());
         assert!(iso.exists());
         assert!(paths.installed_bin().exists());
 
-        let log_path = tmp.path().join("uninstall.log");
+        // Real clean uninstall removes ISO, cache, config, and binary
         let real = uninstall_with_paths(
             &paths,
             &TryUninstallArgs {
                 yes: true,
-                dry_run: false,
-                keep_iso: true,
-                remove_iso: false,
                 keep_deps: true,
-                remove_deps: false,
-                save_log: Some(log_path.clone()),
+                ..Default::default()
             },
             true,
             false,
+            false,
         )
         .unwrap();
-        assert!(!paths.vm_dir("kanso-os").exists());
+        assert!(!real.dry_run);
+        assert_eq!(real.removed_isos.len(), 1);
+        assert!(!iso.exists());
+        assert!(!paths.cache_dir.exists());
         assert!(!paths.config_dir.exists());
         assert!(!paths.installed_bin().exists());
-        assert!(iso.exists(), "keep_iso must preserve downloaded ISO");
-        assert!(real.saved_log.is_some());
-        let log_text = fs::read_to_string(&log_path).unwrap();
-        assert!(log_text.contains("kanso-try uninstall log"));
-        assert!(log_text.contains("kept ISO"));
-    }
-
-    #[test]
-    fn escapes_commas_in_qemu_paths_and_validates_iso_urls() {
-        assert_eq!(
-            qemu_opt_path(Path::new("/tmp/a,b/disk.qcow2")),
-            "/tmp/a,,b/disk.qcow2"
-        );
-        assert_eq!(
-            iso_filename_from_url("https://example.com/dl/kanso-os-1.0-x86_64.iso?token=123")
-                .unwrap(),
-            "kanso-os-1.0-x86_64.iso"
-        );
-        assert!(iso_filename_from_url("https://example.com/dl/not-an-iso.zip").is_err());
     }
 }
