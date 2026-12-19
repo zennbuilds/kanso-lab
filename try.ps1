@@ -88,8 +88,7 @@ if ($SessionUpdate.Changed) {
 }
 
 Write-Host ""
-Write-Host "Installed kanso-try to $BinPath"
-Write-Host "Next time you want to open your Kanso OS VM (or try live again),"
-Write-Host "just open PowerShell or Windows Terminal and run: kanso-try"
+Write-Host "Opening Try Kanso OS..."
+Write-Host "Tip: run kanso-try anytime to try again, or kanso-try uninstall to clean up."
 Write-Host ""
 & $BinPath @args
