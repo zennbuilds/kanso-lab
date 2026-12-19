@@ -16,6 +16,7 @@ use crate::cidata::{
 };
 use crate::doctor::{detect_hypervisor, find_ovmf_pair, find_qemu_tool};
 use crate::paths::{default_bin_dir, validate_resolution};
+use crate::try_gui::{self, GuiArgs};
 use crate::uninstall::{detect_qemu_removal_plan, write_audit_log};
 use crate::util::{
     command_exists, expand_tilde, format_bytes, format_ram_label, free_disk_bytes, host_ram_mb,
@@ -77,6 +78,10 @@ pub struct TryCli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Force the terminal menu instead of opening the visual launcher window
+    #[arg(long, global = true)]
+    pub cli: bool,
+
     #[command(subcommand)]
     pub command: Option<TryCommand>,
 }
@@ -85,6 +90,8 @@ pub struct TryCli {
 pub enum TryCommand {
     /// Boot Kanso OS Live right away
     Start(StartArgs),
+    /// Open the visual Try Kanso OS launcher window
+    Gui(GuiArgs),
     /// Check QEMU, UEFI firmware, hardware acceleration, display viewer, and cached ISO
     Doctor,
     /// Cleanly remove kanso-try, cached ISO, PATH entry, and optionally tools it installed
@@ -380,8 +387,15 @@ impl Drop for TempSessionDir {
 pub fn run(cli: &TryCli) -> Result<()> {
     let paths = TryPaths::resolve()?;
     match &cli.command {
-        None => run_interactive(&paths),
+        None => {
+            if !cli.cli && !cli.json && try_gui::has_graphical_display() {
+                try_gui::run(&paths, &GuiArgs::default())
+            } else {
+                run_interactive(&paths)
+            }
+        }
         Some(TryCommand::Start(args)) => run_start(&paths, args, cli.json),
+        Some(TryCommand::Gui(args)) => try_gui::run(&paths, args),
         Some(TryCommand::Doctor) => run_doctor(&paths, cli.json),
         Some(TryCommand::Uninstall(args)) => run_uninstall(&paths, args, cli.json),
     }

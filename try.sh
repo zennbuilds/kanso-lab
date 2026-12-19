@@ -74,15 +74,13 @@ elif ! install_from_release; then
 fi
 
 echo ""
-echo "Installed kanso-try to ${BIN_PATH}"
+echo "Opening Try Kanso OS..."
 case ":${PATH}:" in
   *":${BIN_DIR}:"*)
-    echo "Next time you want to open your Kanso OS VM (or try live again),"
-    echo "just open a terminal and run: kanso-try"
+    echo "Tip: run \`kanso-try\` anytime to try again, or \`kanso-try uninstall\` to clean up."
     ;;
   *)
-    echo "Add ${BIN_DIR} to your PATH so you can run \`kanso-try\` from any terminal."
-    echo "Until then, you can relaunch anytime with: ${BIN_PATH}"
+    echo "Tip: run \`${BIN_PATH}\` anytime to try again, or \`${BIN_PATH} uninstall\` to clean up."
     ;;
 esac
 echo ""

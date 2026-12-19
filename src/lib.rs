@@ -5,6 +5,7 @@ pub mod grid;
 pub mod paths;
 pub mod sandbox;
 pub mod setup;
+pub mod try_gui;
 pub mod try_vm;
 pub mod uninstall;
 pub mod util;
