@@ -1,21 +1,43 @@
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
+use serde_json::{json, Value};
 
+use crate::apps::{
+    format_app_cmd, parse_batch_steps, parse_mouse_button, resolve_kanso_app, BatchStep,
+};
+use crate::budget::{BudgetLock, ResourceBudget};
+use crate::cidata::{write_autoinstall_cidata_iso, write_try_live_cidata_iso, AutoinstallConfig};
 use crate::cli::{MouseButton, VmCommand};
 use crate::doctor::{detect_hypervisor, find_ovmf_pair, find_qemu_tool};
-use crate::grid::overlay_grid_png;
-use crate::paths::{default_capture_path, resolve_repo_root, validate_name, LabPaths, VmLease};
-use crate::util::{
-    combo_to_wtype_args, command_exists, host_ram_mb, pick_free_port, pick_free_port_at_least,
-    pid_alive, print_json, recommended_max_vms, run_capture, run_checked, shell_quote,
+use crate::grid::{crop_png, diff_png, overlay_grid_png, parse_crop_rect, DiffReport};
+use crate::paths::{
+    default_capture_path, resolve_repo_root, validate_name, validate_resolution, GoldenMeta,
+    LabPaths, VmLease,
 };
+use crate::qga;
+use crate::qmp;
+use crate::sandbox;
+use crate::sync::{
+    build_ustar_archive, compute_sync_delta, load_manifest, save_manifest,
+    vm_apply_synced_files_script,
+};
+use crate::try_vm::{
+    discover_isos_in_dirs, download_iso_release_with_progress, iso_filename_from_url,
+    resolve_latest_iso_release, IsoRelease, TryPaths,
+};
+use crate::util::{
+    combo_to_wtype_args, command_exists, pick_free_port, pick_free_port_at_least, pid_alive,
+    print_json, run_capture, run_checked, shell_quote,
+};
+
+const EMBEDDED_UI_TREE: &str = include_str!("../docker/ui_tree.py");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VmAccel {
@@ -33,6 +55,13 @@ struct VmRuntime {
     accel: VmAccel,
 }
 
+struct GuestExecResult {
+    exit_code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    transport: &'static str,
+}
+
 fn select_vm_accel(
     os: &str,
     arch: &str,
@@ -46,7 +75,7 @@ fn select_vm_accel(
             } else if allow_tcg {
                 Ok(VmAccel::Tcg)
             } else {
-                bail!("/dev/kvm not found. Enable virtualization in BIOS or load kvm_intel/kvm_amd (or pass --allow-tcg for slow software emulation).")
+                bail!("/dev/kvm not accessible. Enable virtualization in BIOS, join the `kvm` group, or pass --allow-tcg for slow software emulation.")
             }
         }
         ("windows", "x86_64") => {
@@ -137,37 +166,75 @@ fn tar_sync_args(repo_root: &Path) -> Vec<String> {
     ]
 }
 
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 #[derive(Debug, Serialize)]
 struct VmListOutput {
     golden_ready: bool,
     golden_disk: String,
+    golden_meta: Option<GoldenMeta>,
     leases: Vec<VmLeaseStatus>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct VmLeaseStatus {
     pub lease: VmLease,
     pub running: bool,
+    pub qga_ready: bool,
 }
 
-pub fn run(paths: &LabPaths, action: &VmCommand, json: bool) -> Result<()> {
+pub fn load_golden_meta(paths: &LabPaths) -> Option<GoldenMeta> {
+    let raw = fs::read_to_string(paths.vm_golden_meta()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn run(paths: &LabPaths, action: &VmCommand, json_out: bool) -> Result<()> {
     match action {
         VmCommand::Init {
             iso,
+            iso_url,
             disk_gb,
             ram_mb,
             cpus,
+            interactive,
             gui,
+            skip_finalize,
+            timeout_mins,
             force,
             allow_tcg,
         } => init_golden(
-            paths, iso, *disk_gb, *ram_mb, *cpus, *gui, *force, *allow_tcg, json,
+            paths,
+            iso.as_deref(),
+            iso_url.as_deref(),
+            *disk_gb,
+            *ram_mb,
+            *cpus,
+            *interactive || *gui,
+            *gui,
+            *skip_finalize,
+            *timeout_mins,
+            *force,
+            *allow_tcg,
+            json_out,
         ),
         VmCommand::Claim {
             name,
             ram_mb,
             cpus,
+            resolution,
             iso,
+            live,
+            repo,
+            wait,
+            wait_desktop,
+            boot_timeout,
+            wait_slot,
+            ttl_mins,
             ssh_user,
             force,
             allow_tcg,
@@ -176,29 +243,174 @@ pub fn run(paths: &LabPaths, action: &VmCommand, json: bool) -> Result<()> {
             name,
             *ram_mb,
             *cpus,
+            resolution,
             iso.as_deref(),
+            *live,
+            repo.as_deref(),
+            *wait || *wait_desktop || repo.is_some(),
+            *wait_desktop,
+            *boot_timeout,
+            *wait_slot,
+            *ttl_mins,
             ssh_user,
             *force,
             *allow_tcg,
-            json,
+            json_out,
         ),
-        VmCommand::Sync { name, repo } => sync_vm(paths, name, repo.as_deref(), json),
-        VmCommand::Exec { name, cmd } => exec_vm(paths, name, cmd, json),
-        VmCommand::State { name } => state_vm(paths, name, json),
-        VmCommand::Screenshot { name, out, grid } => {
-            screenshot_vm(paths, name, out.as_deref(), *grid, json)
-        }
+        VmCommand::Wait {
+            name,
+            desktop,
+            window,
+            text,
+            timeout,
+        } => wait_vm(
+            paths,
+            name,
+            *desktop,
+            window.as_deref(),
+            text.as_deref(),
+            *timeout,
+            json_out,
+        ),
+        VmCommand::Sync {
+            name,
+            repo,
+            with_wallpapers,
+            reload,
+        } => sync_vm(
+            paths,
+            name,
+            repo.as_deref(),
+            *with_wallpapers,
+            *reload,
+            json_out,
+        ),
+        VmCommand::Launch {
+            name,
+            app,
+            page,
+            no_wait,
+            timeout,
+            args,
+        } => launch_vm_app(
+            paths,
+            name,
+            app,
+            page.as_deref(),
+            *no_wait,
+            *timeout,
+            args,
+            json_out,
+        ),
+        VmCommand::Exec {
+            name,
+            root,
+            detach,
+            timeout,
+            cmd,
+        } => exec_vm(paths, name, *root, *detach, *timeout, cmd, json_out),
+        VmCommand::State { name } => state_vm(paths, name, json_out),
+        VmCommand::UiTree {
+            name,
+            query,
+            role,
+            app,
+            all,
+            max_nodes,
+        } => ui_tree_vm(
+            paths,
+            name,
+            query.as_deref(),
+            role.as_deref(),
+            app.as_deref(),
+            *all,
+            *max_nodes,
+            json_out,
+        ),
+        VmCommand::Screenshot {
+            name,
+            out,
+            grid,
+            crop,
+            window,
+            diff,
+            diff_out,
+        } => screenshot_vm(
+            paths,
+            name,
+            out.as_deref(),
+            *grid,
+            crop.as_deref(),
+            window.as_deref(),
+            diff.as_deref(),
+            diff_out.as_deref(),
+            json_out,
+        ),
         VmCommand::Click {
             name,
             x,
             y,
+            text,
+            role,
             button,
             double,
-        } => click_vm(paths, name, *x, *y, *button, *double, json),
-        VmCommand::Key { name, combo } => key_vm(paths, name, combo, json),
-        VmCommand::Type { name, text } => type_vm(paths, name, text, json),
-        VmCommand::Release { name, all } => release(paths, name.as_deref(), *all, json),
-        VmCommand::List => list_vms(paths, json),
+        } => click_vm(
+            paths,
+            name,
+            *x,
+            *y,
+            text.as_deref(),
+            role.as_deref(),
+            *button,
+            *double,
+            json_out,
+        ),
+        VmCommand::Move { name, x, y } => move_vm(paths, name, *x, *y, json_out),
+        VmCommand::Drag {
+            name,
+            x1,
+            y1,
+            x2,
+            y2,
+            button,
+            steps,
+        } => drag_vm(paths, name, *x1, *y1, *x2, *y2, *button, *steps, json_out),
+        VmCommand::Scroll { name, x, y, delta } => scroll_vm(paths, name, *x, *y, *delta, json_out),
+        VmCommand::Key { name, combo } => key_vm(paths, name, combo, json_out),
+        VmCommand::Type { name, text } => type_vm(paths, name, text, json_out),
+        VmCommand::Batch { name, file, steps } => {
+            batch_vm(paths, name, file.as_deref(), steps.as_deref(), json_out)
+        }
+        VmCommand::Logs {
+            name,
+            app,
+            journal,
+            qemu,
+            tail,
+        } => logs_vm(
+            paths,
+            name,
+            app.as_deref(),
+            journal.as_deref(),
+            *qemu,
+            *tail,
+            json_out,
+        ),
+        VmCommand::Reset {
+            name,
+            wait,
+            wait_desktop,
+            timeout,
+        } => reset_vm(
+            paths,
+            name,
+            *wait || *wait_desktop,
+            *wait_desktop,
+            *timeout,
+            json_out,
+        ),
+        VmCommand::Release { name, all } => release(paths, name.as_deref(), *all, json_out),
+        VmCommand::List => list_vms(paths, json_out),
     }
 }
 
@@ -215,7 +427,7 @@ fn ensure_vm_ready(allow_tcg: bool) -> Result<VmRuntime> {
     } else if cfg!(target_os = "macos") {
         "Install QEMU with `brew install qemu`."
     } else {
-        "Install `qemu-full` or `qemu-desktop`."
+        "Install `qemu-desktop` (Arch) or `qemu-system-x86` (Debian/Ubuntu/Fedora)."
     };
     let qemu_bin = find_qemu_tool("qemu-system-x86_64")
         .with_context(|| format!("QEMU (`qemu-system-x86_64`) is required. {qemu_install_hint}"))?;
@@ -239,47 +451,303 @@ fn ensure_vm_ready(allow_tcg: bool) -> Result<VmRuntime> {
     })
 }
 
-fn ensure_ssh_key(paths: &LabPaths) -> Result<PathBuf> {
+fn ensure_ssh_key(paths: &LabPaths) -> Result<(PathBuf, Option<String>)> {
     let key = paths.vm_ssh_key();
-    if key.is_file() {
-        return Ok(key);
+    let pub_key = paths.vm_dir().join("id_ed25519.pub");
+    if !key.is_file() {
+        fs::create_dir_all(paths.vm_dir())?;
+        if command_exists("ssh-keygen") {
+            let _ = run_checked(
+                "ssh-keygen",
+                &[
+                    "-t",
+                    "ed25519",
+                    "-N",
+                    "",
+                    "-C",
+                    "kanso-lab",
+                    "-f",
+                    &key.display().to_string(),
+                ],
+            );
+        }
     }
-    fs::create_dir_all(paths.vm_dir())?;
-    if command_exists("ssh-keygen") {
-        run_checked(
-            "ssh-keygen",
-            &[
-                "-t",
-                "ed25519",
-                "-N",
-                "",
-                "-C",
-                "kanso-lab",
-                "-f",
-                &key.display().to_string(),
-            ],
-        )?;
+    let pub_text = fs::read_to_string(&pub_key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok((key, pub_text))
+}
+
+/// Resolve an ISO for `vm init`: explicit `--iso`, `--iso-url`, cached local ISO, or auto-download latest release.
+fn resolve_init_iso(
+    paths: &LabPaths,
+    iso: Option<&Path>,
+    iso_url: Option<&str>,
+    json_out: bool,
+) -> Result<PathBuf> {
+    if let Some(p) = iso {
+        return fs::canonicalize(p).with_context(|| format!("ISO file not found: {}", p.display()));
     }
-    Ok(key)
+
+    let dl_paths = TryPaths {
+        config_dir: paths.config_dir.clone(),
+        cache_dir: paths.vm_dir(),
+        bin_dir: paths.bin_dir.clone(),
+        downloads_dir: dirs::download_dir()
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Downloads")),
+    };
+
+    if let Some(url) = iso_url {
+        let file_name = iso_filename_from_url(url)?;
+        let release = IsoRelease {
+            version: "custom".into(),
+            file_name,
+            iso_url: url.to_string(),
+            sha256: None,
+            sha256_url: Some(format!("{url}.sha256")),
+            size_label: None,
+            source: "custom URL".into(),
+        };
+        if !json_out {
+            println!("Downloading Kanso OS ISO from {url}...");
+        }
+        return download_iso_release_with_progress(&dl_paths, &release, |prog| {
+            if !json_out && !prog.message.is_empty() {
+                eprintln!("  [iso] {}", prog.message);
+            }
+        });
+    }
+
+    // Check existing caches before downloading.
+    let mut search_dirs = vec![(paths.vm_iso_dir(), "kanso-lab cache")];
+    if let Ok(tp) = TryPaths::resolve() {
+        search_dirs.push((tp.iso_dir(), "kanso-try cache"));
+        search_dirs.push((tp.downloads_dir, "Downloads"));
+    }
+    let found = discover_isos_in_dirs(&search_dirs);
+    if let Some(first) = found.first() {
+        if !json_out {
+            println!(
+                "Using cached Kanso OS ISO: {} ({})",
+                first.path.display(),
+                first.source_label
+            );
+        }
+        return Ok(first.path.clone());
+    }
+
+    // Download and SHA-256 verify latest official Kanso OS ISO automatically.
+    let release = resolve_latest_iso_release().context(
+        "could not resolve latest Kanso OS ISO release (pass --iso /path/to/kanso-os.iso for offline init)",
+    )?;
+    if !json_out {
+        println!(
+            "Downloading official Kanso OS {} ISO ({})...",
+            release.version, release.file_name
+        );
+    }
+    download_iso_release_with_progress(&dl_paths, &release, |prog| {
+        if !json_out && !prog.message.is_empty() {
+            eprintln!("  [iso] {}", prog.message);
+        }
+    })
+}
+
+/// Boot the freshly installed golden disk once with QGA enabled to configure passwordless autologin,
+/// disable idle screen locking, install `kanso-ui-tree`, and trim the image cleanly.
+fn finalize_golden_via_qga(
+    paths: &LabPaths,
+    rt: &VmRuntime,
+    disk: &Path,
+    vars: &Path,
+    ram_mb: u32,
+    cpus: u32,
+    json_out: bool,
+) -> Result<(bool, bool)> {
+    let qga_port = pick_free_port()?;
+    let qmp_port = pick_free_port()?;
+    let vnc_port = pick_free_port_at_least(5900)?;
+    let vnc_display = vnc_port.saturating_sub(5900);
+
+    let mut cmd = Command::new(&rt.qemu_bin);
+    cmd.args(qemu_accel_args(rt.accel));
+    cmd.args([
+        "-smp",
+        &cpus.min(4).to_string(),
+        "-m",
+        &format!("{}M", ram_mb.clamp(2048, 4096)),
+        "-device",
+        "virtio-balloon",
+        "-device",
+        "virtio-rng-pci",
+        "-drive",
+        &format!(
+            "if=pflash,format=raw,readonly=on,file={}",
+            qemu_drive_path(&rt.ovmf_code)
+        ),
+        "-drive",
+        &format!("if=pflash,format=raw,file={}", qemu_drive_path(vars)),
+        "-drive",
+        &format!(
+            "file={},if=virtio,format=qcow2,discard=unmap,detect-zeroes=unmap,cache=writeback",
+            qemu_drive_path(disk)
+        ),
+        "-device",
+        "virtio-vga,edid=on,xres=1280,yres=800",
+        "-vga",
+        "none",
+        "-display",
+        "none",
+        "-vnc",
+        &format!("127.0.0.1:{vnc_display}"),
+        "-device",
+        "virtio-serial-pci",
+        "-chardev",
+        &format!("socket,id=qga0,host=127.0.0.1,port={qga_port},server=on,wait=off"),
+        "-device",
+        "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0",
+        "-qmp",
+        &format!("tcp:127.0.0.1:{qmp_port},server=on,wait=off"),
+        "-netdev",
+        "user,id=net0",
+        "-device",
+        "virtio-net-pci,netdev=net0",
+    ]);
+
+    let finalize_log = paths.vm_golden_dir().join("finalize.log");
+    let log_file = fs::File::create(&finalize_log)?;
+    let log_err = log_file.try_clone()?;
+
+    if !json_out {
+        println!("Finalizing golden image (enabling autologin, QGA, and AT-SPI2 helper)...");
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .context("failed to spawn QEMU for golden finalize boot")?;
+
+    let qga_deadline = Instant::now() + Duration::from_secs(150);
+    let mut qga_ok = false;
+    while Instant::now() < qga_deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        if qga::ping(qga_port) {
+            qga_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(750));
+    }
+
+    if !qga_ok {
+        let _ = qmp::quit(qmp_port);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok((false, false));
+    }
+
+    // Install kanso-ui-tree helper into guest /usr/local/bin/kanso-ui-tree.
+    let _ = qga::write_file(
+        qga_port,
+        "/usr/local/bin/kanso-ui-tree",
+        EMBEDDED_UI_TREE.as_bytes(),
+    );
+
+    // Configure greetd initial_session autologin (preserving default_session greeter!),
+    // passwordless sudo for lab tooling, disable idle lock, and fstrim.
+    let prep_script = r#"
+set -e
+chmod 0755 /usr/local/bin/kanso-ui-tree 2>/dev/null || true
+
+# Configure greetd autologin for first boot into Hyprland while keeping kanso-greeter for logout/greeter tests.
+mkdir -p /etc/greetd
+cat > /etc/greetd/config.toml <<'EOF'
+[terminal]
+vt = 1
+
+[initial_session]
+command = "/usr/lib/kanso/libexec/kanso-start-hyprland"
+user = "kanso"
+
+[default_session]
+command = "env GTK_USE_PORTAL=0 GDK_DEBUG=no-portals dbus-run-session cage -s -mlast -d -- /usr/lib/kanso/libexec/kanso-greeter"
+user = "greeter"
+EOF
+chmod 0644 /etc/greetd/config.toml
+
+# Passwordless sudo for optional SSH/agent root helpers inside disposable lab VMs.
+mkdir -p /etc/sudoers.d
+printf 'kanso ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/90-kanso-lab
+chmod 0440 /etc/sudoers.d/90-kanso-lab
+
+# Disable idle lock in user preferences so headless agent runs never lock mid-test.
+python3 - <<'PYPREF' || true
+import json
+from pathlib import Path
+prefs = Path("/home/kanso/.config/kanso/preferences.json")
+if prefs.is_file():
+    data = json.loads(prefs.read_text(encoding="utf-8"))
+    idle = dict(data.get("idle") or {})
+    idle["lock"] = 0
+    data["idle"] = idle
+    prefs.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PYPREF
+
+mkdir -p /tmp/kanso-lab-logs
+fstrim -av >/dev/null 2>&1 || true
+sync
+"#;
+
+    let res = qga::exec(
+        qga_port,
+        "/usr/bin/bash",
+        &["-c", prep_script],
+        &[],
+        None,
+        Duration::from_secs(60),
+    )?;
+    let autologin_ok = res.exit_code == 0;
+
+    // Power off cleanly so the golden qcow2 filesystem is quiescent and consistent.
+    let _ = qga::shutdown(qga_port, "powerdown");
+    let stop_deadline = Instant::now() + Duration::from_secs(40);
+    while Instant::now() < stop_deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return Ok((true, autologin_ok));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    let _ = qmp::system_powerdown(qmp_port);
+    thread::sleep(Duration::from_secs(5));
+    if child.try_wait()?.is_none() {
+        let _ = qmp::quit(qmp_port);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    Ok((true, autologin_ok))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn init_golden(
     paths: &LabPaths,
-    iso: &Path,
+    iso: Option<&Path>,
+    iso_url: Option<&str>,
     disk_gb: u32,
     ram_mb: u32,
     cpus: u32,
+    interactive: bool,
     gui: bool,
+    skip_finalize: bool,
+    timeout_mins: u64,
     force: bool,
     allow_tcg: bool,
-    json: bool,
+    json_out: bool,
 ) -> Result<()> {
     let rt = ensure_vm_ready(allow_tcg)?;
-    let iso_abs =
-        fs::canonicalize(iso).with_context(|| format!("ISO file not found: {}", iso.display()))?;
-    let iso_arg = tool_path_arg(&iso_abs);
-
     fs::create_dir_all(paths.vm_golden_dir())?;
     let disk = paths.vm_golden_disk();
     let vars = paths.vm_golden_ovmf_vars();
@@ -290,8 +758,17 @@ fn init_golden(
             disk.display()
         );
     }
+
+    let iso_abs = resolve_init_iso(paths, iso, iso_url, json_out)?;
+    let iso_name = iso_abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("kanso-os.iso")
+        .to_string();
+
     let _ = fs::remove_file(&disk);
     let _ = fs::remove_file(&vars);
+    let _ = fs::remove_file(paths.vm_golden_meta());
 
     let qemu_img = rt.qemu_img_bin.to_string_lossy().into_owned();
     run_checked(
@@ -305,26 +782,42 @@ fn init_golden(
         ],
     )?;
     fs::copy(&rt.ovmf_vars, &vars)?;
-    let _ = ensure_ssh_key(paths);
+    let (_, ssh_pub) = ensure_ssh_key(paths)?;
 
     let ssh_port = pick_free_port()?;
     let vnc_port = pick_free_port_at_least(5900)?;
     let vnc_display = vnc_port.saturating_sub(5900);
 
-    if !json {
+    let cidata_iso = paths.vm_golden_dir().join("cidata-autoinstall.iso");
+    if !interactive {
+        let cfg = AutoinstallConfig {
+            ssh_authorized_keys: ssh_pub.into_iter().collect(),
+            ..Default::default()
+        };
+        write_autoinstall_cidata_iso(&cidata_iso, &cfg)?;
+    }
+
+    let install_log = paths.vm_golden_install_log();
+
+    if !json_out {
         if rt.accel == VmAccel::Tcg {
             println!("Warning: running with software TCG emulation (very slow). Consider `kanso-lab sandbox` for UI work.");
         }
-        println!("Booting official Kanso OS ISO to initialize golden base image...");
-        println!("  ISO:  {iso_arg}");
-        println!("  Disk: {} ({disk_gb} GiB)", disk.display());
-        if !gui {
+        if interactive {
+            println!("Booting official Kanso OS ISO in interactive mode...");
+            if !gui {
+                println!("  VNC:  127.0.0.1:{vnc_port}");
+            }
+            println!("Complete installation and power off the VM to finalize the golden image.");
+        } else {
             println!(
-                "  VNC:  127.0.0.1:{vnc_port} (connect with any VNC viewer to finish install)"
+                "Running zero-touch unattended Kanso OS installation into golden base image..."
             );
+            println!("  ISO:  {}", iso_abs.display());
+            println!("  Disk: {} ({disk_gb} GiB)", disk.display());
+            println!("  Log:  {}", install_log.display());
+            println!("  VNC:  127.0.0.1:{vnc_port} (optional live view)");
         }
-        println!("  SSH:  127.0.0.1:{ssh_port}");
-        println!("Complete installation and power off the VM to finalize the golden image.");
     }
 
     let mut cmd = Command::new(&rt.qemu_bin);
@@ -334,8 +827,16 @@ fn init_golden(
         &cpus.to_string(),
         "-m",
         &format!("{ram_mb}M"),
+        "-device",
+        "virtio-balloon",
+        "-device",
+        "virtio-rng-pci",
         "-boot",
-        "order=dc,menu=on",
+        if interactive {
+            "order=dc,menu=on"
+        } else {
+            "order=dc"
+        },
         "-drive",
         &format!(
             "if=pflash,format=raw,readonly=on,file={}",
@@ -345,12 +846,16 @@ fn init_golden(
         &format!("if=pflash,format=raw,file={}", qemu_drive_path(&vars)),
         "-drive",
         &format!(
-            "file={},if=virtio,format=qcow2,discard=unmap",
+            "file={},if=virtio,format=qcow2,discard=unmap,detect-zeroes=unmap,cache=writeback",
             qemu_drive_path(&disk)
         ),
-        "-cdrom",
-        &iso_arg,
-        // Always use safe virtio-vga (never virtio-vga-gl + gtk,gl=on) to avoid Intel i915 hangs.
+        "-drive",
+        &format!(
+            "file={},if=none,id=instiso,media=cdrom,readonly=on",
+            qemu_drive_path(&iso_abs)
+        ),
+        "-device",
+        "ide-cd,drive=instiso",
         "-device",
         "virtio-vga",
         "-vga",
@@ -360,6 +865,21 @@ fn init_golden(
         "-device",
         "virtio-net-pci,netdev=net0",
     ]);
+
+    if !interactive {
+        cmd.args([
+            "-no-reboot",
+            "-drive",
+            &format!(
+                "file={},if=none,id=cidata,media=cdrom,format=raw,readonly=on",
+                qemu_drive_path(&cidata_iso)
+            ),
+            "-device",
+            "ide-cd,drive=cidata",
+            "-serial",
+            &format!("file:{}", qemu_drive_path(&install_log)),
+        ]);
+    }
 
     if gui {
         cmd.args([
@@ -385,24 +905,86 @@ fn init_golden(
         ]);
     }
 
-    let status = cmd
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .context("failed to launch qemu-system-x86_64")?;
-    if !status.success() {
-        bail!("QEMU exited with status {:?}", status.code());
+    if interactive {
+        let status = cmd
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .context("failed to launch qemu-system-x86_64")?;
+        if !status.success() {
+            bail!("QEMU exited with status {:?}", status.code());
+        }
+    } else {
+        let qemu_err_log = paths.vm_golden_dir().join("install-qemu.log");
+        let lf = fs::File::create(&qemu_err_log)?;
+        let lf_err = lf.try_clone()?;
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(lf))
+            .stderr(Stdio::from(lf_err))
+            .spawn()
+            .context("failed to spawn QEMU for unattended install")?;
+
+        let deadline = Instant::now() + Duration::from_secs(timeout_mins.max(5) * 60);
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "unattended Kanso OS installation timed out after {timeout_mins} minute(s). Check {}",
+                    install_log.display()
+                );
+            }
+            thread::sleep(Duration::from_secs(1));
+        };
+        let _ = fs::remove_file(&cidata_iso);
+        if !status.success() {
+            bail!(
+                "unattended installation QEMU exited with {:?} (see {} and {})",
+                status.code(),
+                install_log.display(),
+                qemu_err_log.display()
+            );
+        }
     }
 
-    if json {
-        print_json(&serde_json::json!({
+    let (qga_ready, autologin_ready) = if skip_finalize {
+        (false, false)
+    } else {
+        finalize_golden_via_qga(paths, &rt, &disk, &vars, ram_mb, cpus, json_out)?
+    };
+
+    let meta = GoldenMeta {
+        iso_name,
+        disk_gb,
+        created_unix: now_unix(),
+        qga_ready,
+        autologin_ready,
+        unattended: !interactive,
+    };
+    fs::write(
+        paths.vm_golden_meta(),
+        serde_json::to_string_pretty(&meta)? + "\n",
+    )?;
+
+    if json_out {
+        print_json(&json!({
             "golden_disk": disk.display().to_string(),
             "ovmf_vars": vars.display().to_string(),
+            "meta": meta,
             "ready": true
         }))
     } else {
-        println!("Golden VM base image finalized at {}", disk.display());
+        println!(
+            "Golden VM base image ready at {} (qga={}, autologin={})",
+            disk.display(),
+            qga_ready,
+            autologin_ready
+        );
         Ok(())
     }
 }
@@ -422,12 +1004,180 @@ pub fn load_leases(paths: &LabPaths) -> Result<Vec<VmLeaseStatus>> {
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(lease) = serde_json::from_str::<VmLease>(&raw) {
                 let running = pid_alive(lease.pid);
-                out.push(VmLeaseStatus { lease, running });
+                let qga_ready = running && lease.qga_port > 0 && qga::ping(lease.qga_port);
+                out.push(VmLeaseStatus {
+                    lease,
+                    running,
+                    qga_ready,
+                });
             }
         }
     }
     out.sort_by(|a, b| a.lease.name.cmp(&b.lease.name));
     Ok(out)
+}
+
+/// Fast lease list without QGA ping roundtrips (for budget/reap checks).
+pub fn load_leases_fast(paths: &LabPaths) -> Result<Vec<VmLeaseStatus>> {
+    let dir = paths.vm_leases_dir();
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(lease) = serde_json::from_str::<VmLease>(&raw) {
+                let running = pid_alive(lease.pid);
+                out.push(VmLeaseStatus {
+                    lease,
+                    running,
+                    qga_ready: false,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.lease.name.cmp(&b.lease.name));
+    Ok(out)
+}
+
+fn save_lease(paths: &LabPaths, lease: &VmLease) -> Result<()> {
+    let lease_path = paths.vm_leases_dir().join(format!("{}.json", lease.name));
+    fs::write(lease_path, serde_json::to_string_pretty(lease)? + "\n")?;
+    Ok(())
+}
+
+fn touch_lease(paths: &LabPaths, lease: &mut VmLease) {
+    lease.last_used_unix = now_unix();
+    let _ = save_lease(paths, lease);
+}
+
+fn reap_stale_leases(paths: &LabPaths) -> Vec<String> {
+    let mut reaped = Vec::new();
+    for st in load_leases_fast(paths).unwrap_or_default() {
+        if !st.running {
+            let _ = fs::remove_file(
+                paths
+                    .vm_leases_dir()
+                    .join(format!("{}.json", st.lease.name)),
+            );
+            let _ = fs::remove_dir_all(paths.vm_instances_dir().join(&st.lease.name));
+            reaped.push(st.lease.name);
+        }
+    }
+    reaped
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_vm_process(
+    rt: &VmRuntime,
+    inst_dir: &Path,
+    overlay_disk: &Path,
+    ovmf_vars: &Path,
+    ram_mb: u32,
+    cpus: u32,
+    width: u32,
+    height: u32,
+    ssh_port: u16,
+    vnc_port: u16,
+    qmp_port: u16,
+    qga_port: u16,
+    iso_abs: Option<&Path>,
+    live_mode: bool,
+) -> Result<u32> {
+    let vnc_display = vnc_port.saturating_sub(5900);
+    let mut cmd = Command::new(&rt.qemu_bin);
+    cmd.args(qemu_accel_args(rt.accel));
+    cmd.args([
+        "-smp",
+        &cpus.to_string(),
+        "-m",
+        &format!("{ram_mb}M"),
+        "-device",
+        "virtio-balloon",
+        "-device",
+        "virtio-rng-pci",
+        "-drive",
+        &format!(
+            "if=pflash,format=raw,readonly=on,file={}",
+            qemu_drive_path(&rt.ovmf_code)
+        ),
+        "-drive",
+        &format!("if=pflash,format=raw,file={}", qemu_drive_path(ovmf_vars)),
+        "-drive",
+        &format!(
+            "file={},if=virtio,format=qcow2,discard=unmap,detect-zeroes=unmap,cache=writeback",
+            qemu_drive_path(overlay_disk)
+        ),
+        "-device",
+        &format!("virtio-vga,edid=on,xres={width},yres={height}"),
+        "-vga",
+        "none",
+        "-device",
+        "usb-ehci",
+        "-device",
+        "usb-tablet",
+        "-device",
+        "usb-kbd",
+        "-display",
+        "none",
+        "-vnc",
+        &format!("127.0.0.1:{vnc_display}"),
+        "-device",
+        "virtio-serial-pci",
+        "-chardev",
+        &format!("socket,id=qga0,host=127.0.0.1,port={qga_port},server=on,wait=off"),
+        "-device",
+        "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0",
+        "-qmp",
+        &format!("tcp:127.0.0.1:{qmp_port},server=on,wait=off"),
+        "-netdev",
+        &format!("user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"),
+        "-device",
+        "virtio-net-pci,netdev=net0",
+    ]);
+
+    if let Some(iso_p) = iso_abs {
+        cmd.args([
+            "-boot",
+            "order=dc",
+            "-drive",
+            &format!(
+                "file={},if=none,id=liveiso,media=cdrom,readonly=on",
+                qemu_drive_path(iso_p)
+            ),
+            "-device",
+            "ide-cd,drive=liveiso",
+        ]);
+        if live_mode {
+            let try_cidata = inst_dir.join("try-live-cidata.iso");
+            write_try_live_cidata_iso(&try_cidata, "us")?;
+            cmd.args([
+                "-drive",
+                &format!(
+                    "file={},if=none,id=cidata,media=cdrom,format=raw,readonly=on",
+                    qemu_drive_path(&try_cidata)
+                ),
+                "-device",
+                "ide-cd,drive=cidata",
+            ]);
+        }
+    }
+
+    let log_file = fs::File::create(inst_dir.join("qemu.log"))?;
+    let log_err = log_file.try_clone()?;
+
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .context("failed to spawn qemu-system-x86_64")?;
+    Ok(child.id())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -436,61 +1186,89 @@ fn claim(
     name: &str,
     ram_mb: u32,
     cpus: u32,
+    resolution: &str,
     iso: Option<&Path>,
+    live_mode: bool,
+    repo: Option<&Path>,
+    wait_ready: bool,
+    wait_desktop: bool,
+    boot_timeout: u64,
+    wait_slot: u64,
+    ttl_mins: u64,
     ssh_user: &str,
     force: bool,
     allow_tcg: bool,
-    json: bool,
+    json_out: bool,
 ) -> Result<()> {
     let rt = ensure_vm_ready(allow_tcg)?;
     let clean = validate_name(name)?;
+    let (width, height) = validate_resolution(resolution)?;
+    let repo_abs = match repo {
+        Some(p) => Some(resolve_repo_root(Some(p))?),
+        None => None,
+    };
 
     fs::create_dir_all(paths.vm_leases_dir())?;
     fs::create_dir_all(paths.vm_instances_dir())?;
 
-    // Check active leases and enforce host RAM concurrency cap.
-    let existing = load_leases(paths)?;
-    let mut active_count = 0usize;
-    for st in &existing {
-        if st.running {
-            active_count += 1;
-            if st.lease.name == clean {
+    // Acquire atomic budget lock + optional slot queue waiting for high parallel agent contention.
+    let slot_deadline = Instant::now() + Duration::from_secs(wait_slot);
+    let lease_path = paths.vm_leases_dir().join(format!("{clean}.json"));
+    let mut lease_file = loop {
+        let _lock = BudgetLock::acquire(paths, Duration::from_secs(10))?;
+        reap_stale_leases(paths);
+
+        let existing = load_leases_fast(paths)?;
+        for st in &existing {
+            if st.running && st.lease.name == clean {
                 bail!(
                     "VM lease `{clean}` is already running (PID {})",
                     st.lease.pid
                 );
             }
-        } else {
-            // Reclaim stale lease whose QEMU process already exited.
-            let _ = fs::remove_file(
-                paths
-                    .vm_leases_dir()
-                    .join(format!("{}.json", st.lease.name)),
-            );
-            let _ = fs::remove_dir_all(paths.vm_instances_dir().join(&st.lease.name));
         }
-    }
 
-    if !force {
-        if let Some(total_ram) = host_ram_mb() {
-            let max_vms = recommended_max_vms(total_ram, ram_mb);
-            if active_count >= max_vms {
-                bail!(
-                    "concurrency guard: {active_count} VM(s) already active (host has {:.1} GiB RAM, limit {max_vms} @ {} MiB each). Release a VM or pass --force.",
-                    total_ram as f64 / 1024.0,
-                    ram_mb
-                );
+        let budget_ok = if force {
+            Ok(())
+        } else {
+            let active_vm_rams: Vec<u32> = existing
+                .iter()
+                .filter(|s| s.running)
+                .map(|s| s.lease.ram_mb)
+                .collect();
+            let running_sandboxes = if command_exists("docker") {
+                sandbox::list_containers()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| s.running)
+                    .count()
+            } else {
+                0
+            };
+            let budget = ResourceBudget::from_host(running_sandboxes, &active_vm_rams);
+            budget.check_fit(u64::from(ram_mb), "VM")
+        };
+
+        match budget_ok {
+            Ok(()) => {
+                let lf = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lease_path)
+                    .with_context(|| {
+                        format!("failed to acquire lease `{clean}` (already claimed?)")
+                    })?;
+                break lf;
+            }
+            Err(err) => {
+                if Instant::now() >= slot_deadline {
+                    return Err(err);
+                }
+                drop(_lock);
+                thread::sleep(Duration::from_millis(1500));
             }
         }
-    }
-
-    // Acquire atomic lease file before creating disk/process.
-    let lease_path = paths.vm_leases_dir().join(format!("{clean}.json"));
-    let mut lease_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lease_path)
-        .with_context(|| format!("failed to acquire lease `{clean}` (already claimed?)"))?;
+    };
 
     let inst_dir = paths.vm_instances_dir().join(&clean);
     let _ = fs::remove_dir_all(&inst_dir);
@@ -506,129 +1284,140 @@ fn claim(
     };
 
     let qemu_img = rt.qemu_img_bin.to_string_lossy().into_owned();
-    if iso_abs.is_some() {
-        run_checked(
-            &qemu_img,
-            &[
-                "create",
-                "-f",
-                "qcow2",
-                &tool_path_arg(&overlay_disk),
-                "20G",
-            ],
-        )?;
-        fs::copy(&rt.ovmf_vars, &ovmf_vars)?;
-    } else {
-        let golden_disk = paths.vm_golden_disk();
-        let golden_vars = paths.vm_golden_ovmf_vars();
-        if !golden_disk.is_file() || !golden_vars.is_file() {
-            let _ = fs::remove_file(&lease_path);
-            let _ = fs::remove_dir_all(&inst_dir);
-            bail!(
-                "golden VM image not initialized. Run `kanso-lab vm init --iso /path/to/kanso-os.iso` first (or pass --iso to boot a live ISO directly)."
-            );
+    let prep_result: Result<()> = (|| {
+        if iso_abs.is_some() {
+            run_checked(
+                &qemu_img,
+                &[
+                    "create",
+                    "-f",
+                    "qcow2",
+                    &tool_path_arg(&overlay_disk),
+                    "20G",
+                ],
+            )?;
+            fs::copy(&rt.ovmf_vars, &ovmf_vars)?;
+        } else {
+            let golden_disk = paths.vm_golden_disk();
+            let golden_vars = paths.vm_golden_ovmf_vars();
+            if !golden_disk.is_file() || !golden_vars.is_file() {
+                bail!(
+                    "golden VM image not initialized. Run `kanso-lab vm init` first (or pass --iso to boot a live ISO directly)."
+                );
+            }
+            run_checked(
+                &qemu_img,
+                &[
+                    "create",
+                    "-f",
+                    "qcow2",
+                    "-b",
+                    &tool_path_arg(&golden_disk),
+                    "-F",
+                    "qcow2",
+                    &tool_path_arg(&overlay_disk),
+                ],
+            )?;
+            fs::copy(&golden_vars, &ovmf_vars)?;
         }
-        run_checked(
-            &qemu_img,
-            &[
-                "create",
-                "-f",
-                "qcow2",
-                "-b",
-                &tool_path_arg(&golden_disk),
-                "-F",
-                "qcow2",
-                &tool_path_arg(&overlay_disk),
-            ],
-        )?;
-        fs::copy(&golden_vars, &ovmf_vars)?;
+        Ok(())
+    })();
+    if let Err(err) = prep_result {
+        let _ = fs::remove_file(&lease_path);
+        let _ = fs::remove_dir_all(&inst_dir);
+        return Err(err);
     }
 
     let ssh_port = pick_free_port()?;
     let vnc_port = pick_free_port_at_least(5900)?;
-    let vnc_display = vnc_port.saturating_sub(5900);
     let qmp_port = pick_free_port()?;
+    let qga_port = pick_free_port()?;
 
-    let mut cmd = Command::new(&rt.qemu_bin);
-    cmd.args(qemu_accel_args(rt.accel));
-    cmd.args([
-        "-smp",
-        &cpus.to_string(),
-        "-m",
-        &format!("{ram_mb}M"),
-        "-drive",
-        &format!(
-            "if=pflash,format=raw,readonly=on,file={}",
-            qemu_drive_path(&rt.ovmf_code)
-        ),
-        "-drive",
-        &format!("if=pflash,format=raw,file={}", qemu_drive_path(&ovmf_vars)),
-        "-drive",
-        &format!(
-            "file={},if=virtio,format=qcow2,discard=unmap",
-            qemu_drive_path(&overlay_disk)
-        ),
-        "-device",
-        "virtio-vga",
-        "-vga",
-        "none",
-        "-display",
-        "none",
-        "-vnc",
-        &format!("127.0.0.1:{vnc_display}"),
-        "-qmp",
-        &format!("tcp:127.0.0.1:{qmp_port},server=on,wait=off"),
-        "-netdev",
-        &format!("user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"),
-        "-device",
-        "virtio-net-pci,netdev=net0",
-    ]);
+    let pid = match spawn_vm_process(
+        &rt,
+        &inst_dir,
+        &overlay_disk,
+        &ovmf_vars,
+        ram_mb,
+        cpus,
+        width,
+        height,
+        ssh_port,
+        vnc_port,
+        qmp_port,
+        qga_port,
+        iso_abs.as_deref(),
+        live_mode,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = fs::remove_file(&lease_path);
+            let _ = fs::remove_dir_all(&inst_dir);
+            return Err(err);
+        }
+    };
 
-    if let Some(ref iso_p) = iso_abs {
-        cmd.args(["-boot", "order=dc", "-cdrom", &tool_path_arg(iso_p)]);
-    }
-
-    let log_file = fs::File::create(inst_dir.join("qemu.log"))?;
-    let log_err = log_file.try_clone()?;
-
-    let child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-        .context("failed to spawn qemu-system-x86_64")?;
-
-    let created_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
+    let now = now_unix();
     let lease = VmLease {
         name: clean.clone(),
-        pid: child.id(),
+        pid,
         ssh_port,
         vnc_port,
         ssh_user: ssh_user.to_string(),
         ram_mb,
         cpus,
         qmp_port,
+        qga_port,
+        resolution: Some(format!("{width}x{height}")),
         overlay_disk,
         ovmf_vars,
         iso_path: iso_abs,
-        created_unix,
+        live_mode,
+        repo_path: repo_abs.clone(),
+        ttl_mins: Some(ttl_mins),
+        created_unix: now,
+        last_used_unix: now,
     };
 
     lease_file.write_all((serde_json::to_string_pretty(&lease)? + "\n").as_bytes())?;
+    drop(lease_file);
 
-    if json {
-        print_json(&lease)
+    let mut ready_info: Option<Value> = None;
+    if wait_ready {
+        ready_info = Some(wait_vm_inner(
+            paths,
+            &lease,
+            wait_desktop,
+            None,
+            None,
+            boot_timeout,
+        )?);
+    }
+
+    let mut sync_info: Option<Value> = None;
+    if let Some(ref rp) = repo_abs {
+        sync_info = Some(sync_vm_inner(paths, &lease, rp, false, false)?);
+    }
+
+    if json_out {
+        print_json(&json!({
+            "lease": lease,
+            "ready": ready_info,
+            "sync": sync_info,
+        }))
     } else {
         if rt.accel == VmAccel::Tcg {
             println!("Warning: running with software TCG emulation (very slow). Consider `kanso-lab sandbox` for UI work.");
         }
         println!(
-            "VM `{}` claimed (PID {}, SSH 127.0.0.1:{}, VNC 127.0.0.1:{}, QMP 127.0.0.1:{})",
-            lease.name, lease.pid, lease.ssh_port, lease.vnc_port, lease.qmp_port
+            "VM `{}` claimed (PID {}, {} MiB, {} vCPU, QGA 127.0.0.1:{}, QMP 127.0.0.1:{}, VNC 127.0.0.1:{})",
+            lease.name,
+            lease.pid,
+            lease.ram_mb,
+            lease.cpus,
+            lease.qga_port,
+            lease.qmp_port,
+            lease.vnc_port,
         );
         Ok(())
     }
@@ -641,13 +1430,14 @@ fn load_active_lease(paths: &LabPaths, name: &str) -> Result<VmLease> {
         bail!("no VM lease named `{clean}` (run `kanso-lab vm claim {clean}` first)");
     }
     let raw = fs::read_to_string(&lease_path)?;
-    let lease: VmLease = serde_json::from_str(&raw)?;
+    let mut lease: VmLease = serde_json::from_str(&raw)?;
     if !pid_alive(lease.pid) {
         bail!(
             "VM `{clean}` is no longer running (PID {} exited). Run `kanso-lab vm release {clean}`.",
             lease.pid
         );
     }
+    touch_lease(paths, &mut lease);
     Ok(lease)
 }
 
@@ -682,7 +1472,8 @@ fn vm_wayland_prefix() -> &'static str {
     r#"export XDG_RUNTIME_DIR="/run/user/$(id -u)"; \
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | head -n1 | xargs -r basename)}"; \
 export HYPRLAND_INSTANCE_SIGNATURE="${HYPRLAND_INSTANCE_SIGNATURE:-$(ls "$XDG_RUNTIME_DIR"/hypr 2>/dev/null | head -n1)}"; \
-export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"; "#
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"; \
+export GTK_A11Y=atspi; export NO_AT_BRIDGE=0; "#
 }
 
 fn ssh_run(paths: &LabPaths, lease: &VmLease, remote_cmd: &str) -> Result<std::process::Output> {
@@ -692,12 +1483,217 @@ fn ssh_run(paths: &LabPaths, lease: &VmLease, remote_cmd: &str) -> Result<std::p
     run_capture("ssh", &refs)
 }
 
+/// Run a shell script inside the guest using QEMU Guest Agent (primary, zero-SSH) with SSH fallback.
+fn guest_run(
+    paths: &LabPaths,
+    lease: &VmLease,
+    script: &str,
+    as_root: bool,
+    timeout: Duration,
+) -> Result<GuestExecResult> {
+    if lease.qga_port > 0 && qga::ping(lease.qga_port) {
+        let full_cmd = if as_root {
+            script.to_string()
+        } else {
+            let user_script = format!("{}{}", vm_wayland_prefix(), script);
+            format!(
+                "su -s /bin/bash {} -c {}",
+                shell_quote(&lease.ssh_user),
+                shell_quote(&user_script)
+            )
+        };
+        let out = qga::exec(
+            lease.qga_port,
+            "/usr/bin/bash",
+            &["-c", &full_cmd],
+            &[],
+            None,
+            timeout,
+        )?;
+        return Ok(GuestExecResult {
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            transport: "qga",
+        });
+    }
+
+    if command_exists("ssh") {
+        let remote = if as_root {
+            format!("sudo bash -c {}", shell_quote(script))
+        } else {
+            script.to_string()
+        };
+        let out = ssh_run(paths, lease, &remote)?;
+        return Ok(GuestExecResult {
+            exit_code: out.status.code().unwrap_or(1),
+            stdout: out.stdout,
+            stderr: out.stderr,
+            transport: "ssh",
+        });
+    }
+
+    bail!(
+        "neither QEMU Guest Agent (port {}) nor SSH (port {}) is reachable for VM `{}` (wait for boot with `kanso-lab vm wait {}`)",
+        lease.qga_port,
+        lease.ssh_port,
+        lease.name,
+        lease.name
+    );
+}
+
+fn wait_vm_inner(
+    paths: &LabPaths,
+    lease: &VmLease,
+    desktop: bool,
+    window: Option<&str>,
+    text: Option<&str>,
+    timeout_secs: u64,
+) -> Result<Value> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(5));
+    // Stage 1: Wait for guest agent (or SSH fallback) to respond.
+    let transport = loop {
+        if !pid_alive(lease.pid) {
+            bail!(
+                "VM `{}` exited while waiting for boot (PID {}). Check {}",
+                lease.name,
+                lease.pid,
+                paths
+                    .vm_instances_dir()
+                    .join(&lease.name)
+                    .join("qemu.log")
+                    .display()
+            );
+        }
+        if lease.qga_port > 0 && qga::ping(lease.qga_port) {
+            break "qga";
+        }
+        if command_exists("ssh") {
+            if let Ok(out) = ssh_run(paths, lease, "true") {
+                if out.status.success() {
+                    break "ssh";
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out after {timeout_secs}s waiting for guest agent / SSH in VM `{}`",
+                lease.name
+            );
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
+
+    // Stage 2: Optionally wait for Hyprland compositor socket.
+    let need_desktop = desktop || window.is_some() || text.is_some();
+    if need_desktop {
+        loop {
+            if let Ok(st) = query_state_json(paths, lease) {
+                let has_monitors = st["monitors"]
+                    .as_array()
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+                if has_monitors {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out after {timeout_secs}s waiting for Hyprland desktop in VM `{}`",
+                    lease.name
+                );
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    // Stage 3: Optionally wait for window or AT-SPI2 text.
+    let mut matched_window: Option<Value> = None;
+    let mut matched_widget: Option<Value> = None;
+    if window.is_some() || text.is_some() {
+        loop {
+            let win_ok = match window {
+                Some(needle) => {
+                    let st = query_state_json(paths, lease)?;
+                    if let Some(w) = find_hypr_window(&st, needle) {
+                        matched_window = Some(w.clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => true,
+            };
+            let text_ok = if win_ok {
+                match text {
+                    Some(needle) => {
+                        let tree =
+                            query_ui_tree_vm(paths, lease, Some(needle), None, None, false, 10)?;
+                        if let Some(first) = tree["nodes"].as_array().and_then(|a| a.first()) {
+                            matched_widget = Some(first.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => true,
+                }
+            } else {
+                false
+            };
+
+            if win_ok && text_ok {
+                break;
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out waiting for window={window:?} text={text:?} in VM `{}`",
+                    lease.name
+                );
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    Ok(json!({
+        "name": lease.name,
+        "ready": true,
+        "transport": transport,
+        "desktop_ready": need_desktop,
+        "window": matched_window,
+        "widget": matched_widget,
+    }))
+}
+
+fn wait_vm(
+    paths: &LabPaths,
+    name: &str,
+    desktop: bool,
+    window: Option<&str>,
+    text: Option<&str>,
+    timeout: u64,
+    json_out: bool,
+) -> Result<()> {
+    let lease = load_active_lease(paths, name)?;
+    let res = wait_vm_inner(paths, &lease, desktop, window, text, timeout)?;
+    if json_out {
+        print_json(&res)
+    } else {
+        println!(
+            "VM `{}` is ready (transport={}).",
+            lease.name,
+            res["transport"].as_str().unwrap_or("qga")
+        );
+        Ok(())
+    }
+}
+
 fn sync_via_tar_ssh(paths: &LabPaths, lease: &VmLease, repo_root: &Path) -> Result<()> {
     if !command_exists("tar") {
-        bail!("`tar` is required for `kanso-lab vm sync`");
+        bail!("`tar` is required for SSH vm sync fallback");
     }
     if !command_exists("ssh") {
-        bail!("`ssh` is required for `kanso-lab vm sync`");
+        bail!("`ssh` is required for SSH vm sync fallback");
     }
 
     let mut tar_child = Command::new("tar")
@@ -763,79 +1759,243 @@ fn sync_via_tar_ssh(paths: &LabPaths, lease: &VmLease, repo_root: &Path) -> Resu
     Ok(())
 }
 
-fn sync_vm(paths: &LabPaths, name: &str, repo: Option<&Path>, json: bool) -> Result<()> {
-    let lease = load_active_lease(paths, name)?;
-    let repo_root = resolve_repo_root(repo)?;
+fn sync_vm_inner(
+    paths: &LabPaths,
+    lease: &VmLease,
+    repo_root: &Path,
+    with_wallpapers: bool,
+    reload_hypr: bool,
+) -> Result<Value> {
+    let manifest_path = paths
+        .vm_instances_dir()
+        .join(&lease.name)
+        .join("sync-manifest.json");
+    let prev = load_manifest(&manifest_path);
+    let delta = compute_sync_delta(repo_root, prev.as_ref(), with_wallpapers)?;
 
-    if cfg!(unix) && command_exists("rsync") {
-        let dest = format!("{}@127.0.0.1:/tmp/kanso-os-sync/", lease.ssh_user);
-        let mut ssh_cmd = format!(
-            "ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p {}",
-            lease.ssh_port
-        );
-        let key = paths.vm_ssh_key();
-        if key.is_file() {
-            ssh_cmd.push_str(&format!(" -i {}", shell_quote(&key.display().to_string())));
+    if delta.changed.is_empty() && delta.removed.is_empty() {
+        if reload_hypr {
+            let _ = guest_run(
+                paths,
+                lease,
+                "hyprctl reload",
+                false,
+                Duration::from_secs(10),
+            );
         }
-        run_checked(
-            "rsync",
-            &[
-                "-az",
-                "--delete",
-                "--exclude=.git",
-                "--exclude=target",
-                "-e",
-                &ssh_cmd,
-                &format!("{}/", repo_root.display()),
-                &dest,
-            ],
-        )?;
-    } else {
-        sync_via_tar_ssh(paths, &lease, &repo_root)?;
-    }
-
-    let install_cmd = "sudo cp -a /tmp/kanso-os-sync/scripts/. /usr/lib/kanso/scripts/ && \
-sudo cp -a /tmp/kanso-os-sync/themes/. /usr/share/kanso/themes/ && \
-sudo cp -a /tmp/kanso-os-sync/settings/. /usr/share/kanso/settings/";
-    let out = ssh_run(paths, &lease, install_cmd)?;
-    if !out.status.success() {
-        bail!(
-            "failed to apply synced files inside VM: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    if json {
-        print_json(&serde_json::json!({
+        return Ok(json!({
             "name": lease.name,
             "synced_from": repo_root.display().to_string(),
+            "transport": "noop",
+            "changed_files": 0,
+            "removed_files": 0,
+            "unchanged_files": delta.unchanged,
             "ok": true
-        }))
+        }));
+    }
+
+    let transport: &str;
+    if lease.qga_port > 0 && qga::ping(lease.qga_port) {
+        transport = "qga-incremental";
+        if !delta.changed.is_empty() {
+            let tar_bytes = build_ustar_archive(&delta.changed)?;
+            qga::write_file(lease.qga_port, "/tmp/kanso-sync.tar", &tar_bytes)?;
+            let unpack = qga::exec(
+                lease.qga_port,
+                "/usr/bin/bash",
+                &[
+                    "-c",
+                    "mkdir -p /tmp/kanso-os-sync && tar -xf /tmp/kanso-sync.tar -C /tmp/kanso-os-sync && rm -f /tmp/kanso-sync.tar",
+                ],
+                &[],
+                None,
+                Duration::from_secs(60),
+            )?;
+            if unpack.exit_code != 0 {
+                bail!(
+                    "failed to unpack incremental sync archive inside VM: {}",
+                    String::from_utf8_lossy(&unpack.stderr)
+                );
+            }
+        }
+        let apply_script = vm_apply_synced_files_script(&delta.removed);
+        let apply = qga::exec(
+            lease.qga_port,
+            "/usr/bin/bash",
+            &["-c", &apply_script],
+            &[],
+            None,
+            Duration::from_secs(60),
+        )?;
+        if apply.exit_code != 0 {
+            bail!(
+                "failed to apply synced files inside VM: {}",
+                String::from_utf8_lossy(&apply.stderr)
+            );
+        }
     } else {
-        println!("Synced {} into VM `{}`", repo_root.display(), lease.name);
+        transport = if cfg!(unix) && command_exists("rsync") {
+            let dest = format!("{}@127.0.0.1:/tmp/kanso-os-sync/", lease.ssh_user);
+            let mut ssh_cmd = format!(
+                "ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p {}",
+                lease.ssh_port
+            );
+            let key = paths.vm_ssh_key();
+            if key.is_file() {
+                ssh_cmd.push_str(&format!(" -i {}", shell_quote(&key.display().to_string())));
+            }
+            run_checked(
+                "rsync",
+                &[
+                    "-az",
+                    "--delete",
+                    "--exclude=.git",
+                    "--exclude=target",
+                    "-e",
+                    &ssh_cmd,
+                    &format!("{}/", repo_root.display()),
+                    &dest,
+                ],
+            )?;
+            "rsync"
+        } else {
+            sync_via_tar_ssh(paths, lease, repo_root)?;
+            "tar-ssh"
+        };
+        let apply_script = vm_apply_synced_files_script(&delta.removed);
+        let res = guest_run(paths, lease, &apply_script, true, Duration::from_secs(60))?;
+        if res.exit_code != 0 {
+            bail!(
+                "failed to apply synced files inside VM: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+    }
+
+    save_manifest(&manifest_path, &delta.manifest)?;
+
+    if reload_hypr {
+        let _ = guest_run(
+            paths,
+            lease,
+            "hyprctl reload",
+            false,
+            Duration::from_secs(10),
+        );
+    }
+
+    Ok(json!({
+        "name": lease.name,
+        "synced_from": repo_root.display().to_string(),
+        "transport": transport,
+        "changed_files": delta.changed.len(),
+        "removed_files": delta.removed.len(),
+        "unchanged_files": delta.unchanged,
+        "reloaded_hyprland": reload_hypr,
+        "ok": true
+    }))
+}
+
+fn sync_vm(
+    paths: &LabPaths,
+    name: &str,
+    repo: Option<&Path>,
+    with_wallpapers: bool,
+    reload: bool,
+    json_out: bool,
+) -> Result<()> {
+    let lease = load_active_lease(paths, name)?;
+    let repo_candidate = repo.or(lease.repo_path.as_deref());
+    let repo_root = resolve_repo_root(repo_candidate)?;
+    let res = sync_vm_inner(paths, &lease, &repo_root, with_wallpapers, reload)?;
+
+    if json_out {
+        print_json(&res)
+    } else {
+        println!(
+            "Synced {} into VM `{}` ({} changed, {} removed, {} unchanged via {})",
+            repo_root.display(),
+            lease.name,
+            res["changed_files"].as_u64().unwrap_or(0),
+            res["removed_files"].as_u64().unwrap_or(0),
+            res["unchanged_files"].as_u64().unwrap_or(0),
+            res["transport"].as_str().unwrap_or("qga")
+        );
         Ok(())
     }
 }
 
-fn exec_vm(paths: &LabPaths, name: &str, cmd: &[String], json: bool) -> Result<()> {
+fn exec_vm(
+    paths: &LabPaths,
+    name: &str,
+    as_root: bool,
+    detach: bool,
+    timeout_secs: u64,
+    cmd: &[String],
+    json_out: bool,
+) -> Result<()> {
     let lease = load_active_lease(paths, name)?;
     let joined = cmd
         .iter()
         .map(|s| shell_quote(s))
         .collect::<Vec<_>>()
         .join(" ");
-    let out = ssh_run(paths, &lease, &joined)?;
+
+    if detach && lease.qga_port > 0 && qga::ping(lease.qga_port) {
+        let full = if as_root {
+            format!("nohup {joined} >/dev/null 2>&1 </dev/null &")
+        } else {
+            let u = format!(
+                "{}{} >/dev/null 2>&1 </dev/null &",
+                vm_wayland_prefix(),
+                joined
+            );
+            format!(
+                "su -s /bin/bash {} -c {}",
+                shell_quote(&lease.ssh_user),
+                shell_quote(&u)
+            )
+        };
+        let pid = qga::exec_detached(lease.qga_port, "/usr/bin/bash", &["-c", &full], &[])?;
+        if json_out {
+            return print_json(&json!({
+                "detached": true,
+                "pid": pid,
+                "transport": "qga",
+                "exit_code": 0,
+            }));
+        }
+        println!(
+            "Started detached command in VM `{}` (guest PID {pid})",
+            lease.name
+        );
+        return Ok(());
+    }
+
+    let script = if detach {
+        format!("nohup {joined} >/dev/null 2>&1 </dev/null &")
+    } else {
+        joined
+    };
+    let out = guest_run(
+        paths,
+        &lease,
+        &script,
+        as_root,
+        Duration::from_secs(timeout_secs.max(5)),
+    )?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    let code = out.status.code().unwrap_or(1);
-    if json {
-        print_json(&serde_json::json!({
-            "exit_code": code,
+    if json_out {
+        print_json(&json!({
+            "exit_code": out.exit_code,
+            "detached": detach,
+            "transport": out.transport,
             "stdout": stdout,
             "stderr": stderr,
         }))?;
-        if !out.status.success() {
-            bail!("VM exec exited with status {code}");
+        if out.exit_code != 0 {
+            bail!("VM exec exited with status {}", out.exit_code);
         }
         return Ok(());
     }
@@ -845,14 +2005,13 @@ fn exec_vm(paths: &LabPaths, name: &str, cmd: &[String], json: bool) -> Result<(
     if !stderr.is_empty() {
         eprint!("{stderr}");
     }
-    if !out.status.success() {
-        bail!("VM exec exited with status {code}");
+    if out.exit_code != 0 {
+        bail!("VM exec exited with status {}", out.exit_code);
     }
     Ok(())
 }
 
-fn state_vm(paths: &LabPaths, name: &str, json: bool) -> Result<()> {
-    let lease = load_active_lease(paths, name)?;
+fn query_state_json(paths: &LabPaths, lease: &VmLease) -> Result<Value> {
     let py = r#"python3 - <<'PY'
 import json, subprocess
 def hjson(cmd):
@@ -863,29 +2022,38 @@ def hjson(cmd):
         return json.loads(p.stdout)
     except Exception:
         return None
+err_p = subprocess.run(["hyprctl", "configerrors"], capture_output=True, text=True)
+cfg_errors = [l.strip() for l in (err_p.stdout or "").splitlines() if l.strip()] if err_p.returncode == 0 else []
 print(json.dumps({
     "monitors": hjson("monitors") or [],
     "clients": hjson("clients") or [],
     "activewindow": hjson("activewindow") or {},
     "layers": hjson("layers") or {},
+    "configerrors": cfg_errors,
 }))
 PY"#;
-    let out = ssh_run(paths, &lease, py)?;
-    if !out.status.success() {
+    let out = guest_run(paths, lease, py, false, Duration::from_secs(15))?;
+    if out.exit_code != 0 {
         bail!(
             "failed to query Hyprland state in VM `{}`: {}",
             lease.name,
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    if json {
+    serde_json::from_slice(&out.stdout).context("failed to parse Hyprland state JSON")
+}
+
+fn state_vm(paths: &LabPaths, name: &str, json_out: bool) -> Result<()> {
+    let lease = load_active_lease(paths, name)?;
+    let val = query_state_json(paths, &lease)?;
+    if json_out {
         return print_json(&val);
     }
     let monitors = val["monitors"].as_array().map(|a| a.len()).unwrap_or(0);
     let clients = val["clients"].as_array().cloned().unwrap_or_default();
+    let cfg_errs = val["configerrors"].as_array().map(|a| a.len()).unwrap_or(0);
     println!(
-        "VM `{}`: {monitors} monitor(s), {} window(s)",
+        "VM `{}`: {monitors} monitor(s), {} window(s), {cfg_errs} Hyprland config error(s)",
         lease.name,
         clients.len()
     );
@@ -899,14 +2067,205 @@ PY"#;
     Ok(())
 }
 
-fn screenshot_vm(
+fn find_hypr_window<'a>(state_val: &'a Value, needle: &str) -> Option<&'a Value> {
+    let low = needle.to_ascii_lowercase();
+    state_val["clients"].as_array()?.iter().find(|c| {
+        let class = c["class"].as_str().unwrap_or("").to_ascii_lowercase();
+        let title = c["title"].as_str().unwrap_or("").to_ascii_lowercase();
+        class.contains(&low) || title.contains(&low)
+    })
+}
+
+fn query_ui_tree_vm(
+    paths: &LabPaths,
+    lease: &VmLease,
+    query: Option<&str>,
+    role: Option<&str>,
+    app: Option<&str>,
+    all: bool,
+    max_nodes: u32,
+) -> Result<Value> {
+    // Ensure helper exists inside guest if this VM wasn't initialized with finalize.
+    if lease.qga_port > 0 && qga::ping(lease.qga_port) {
+        let check = qga::exec(
+            lease.qga_port,
+            "/usr/bin/test",
+            &["-x", "/usr/local/bin/kanso-ui-tree"],
+            &[],
+            None,
+            Duration::from_secs(5),
+        );
+        if !matches!(check, Ok(r) if r.exit_code == 0) {
+            let _ = qga::write_file(
+                lease.qga_port,
+                "/usr/local/bin/kanso-ui-tree",
+                EMBEDDED_UI_TREE.as_bytes(),
+            );
+            let _ = qga::exec(
+                lease.qga_port,
+                "/usr/bin/chmod",
+                &["0755", "/usr/local/bin/kanso-ui-tree"],
+                &[],
+                None,
+                Duration::from_secs(5),
+            );
+        }
+    }
+
+    let mut cmd = format!("/usr/local/bin/kanso-ui-tree --max-nodes {max_nodes}");
+    if let Some(q) = query {
+        cmd.push_str(&format!(" --query {}", shell_quote(q)));
+    }
+    if let Some(r) = role {
+        cmd.push_str(&format!(" --role {}", shell_quote(r)));
+    }
+    if let Some(a) = app {
+        cmd.push_str(&format!(" --app {}", shell_quote(a)));
+    }
+    if all {
+        cmd.push_str(" --all");
+    }
+
+    let out = guest_run(paths, lease, &cmd, false, Duration::from_secs(20))?;
+    if out.exit_code != 0 {
+        bail!(
+            "kanso-ui-tree failed in VM `{}`: {}{}",
+            lease.name,
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    serde_json::from_slice(&out.stdout).context("failed to parse AT-SPI2 UI tree JSON from VM")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ui_tree_vm(
     paths: &LabPaths,
     name: &str,
-    out_path: Option<&Path>,
-    grid: bool,
-    json: bool,
+    query: Option<&str>,
+    role: Option<&str>,
+    app: Option<&str>,
+    all: bool,
+    max_nodes: u32,
+    json_out: bool,
 ) -> Result<()> {
     let lease = load_active_lease(paths, name)?;
+    let val = query_ui_tree_vm(paths, &lease, query, role, app, all, max_nodes)?;
+    if json_out {
+        return print_json(&val);
+    }
+    let nodes = val["nodes"].as_array().cloned().unwrap_or_default();
+    println!(
+        "UI tree for VM `{}` ({} widget(s)):",
+        lease.name,
+        nodes.len()
+    );
+    for n in &nodes {
+        let role = n["role"].as_str().unwrap_or("");
+        let label = n["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| n["text"].as_str())
+            .unwrap_or("");
+        if let Some(c) = n["center"].as_array() {
+            println!(
+                "  [{role}] {:?} center=({}, {})",
+                label,
+                c[0].as_i64().unwrap_or(0),
+                c[1].as_i64().unwrap_or(0)
+            );
+        } else {
+            println!("  [{role}] {:?}", label);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_vm_app(
+    paths: &LabPaths,
+    name: &str,
+    app: &str,
+    page: Option<&str>,
+    no_wait: bool,
+    timeout: u64,
+    extra_args: &[String],
+    json_out: bool,
+) -> Result<()> {
+    let lease = load_active_lease(paths, name)?;
+    let spec = resolve_kanso_app(app, page, extra_args)?;
+    let log_path = format!("/tmp/kanso-lab-logs/{}.log", spec.log_name);
+    let cmd_str = format_app_cmd(&spec.argv);
+    let script = format!(
+        "mkdir -p /tmp/kanso-lab-logs && nohup {cmd_str} > {log} 2>&1 < /dev/null & echo $!",
+        log = shell_quote(&log_path)
+    );
+    let out = guest_run(paths, &lease, &script, false, Duration::from_secs(15))?;
+    if out.exit_code != 0 {
+        bail!(
+            "failed to launch `{}` in VM `{}`: {}",
+            spec.id,
+            lease.name,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let pid: u32 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+
+    let mut mapped_window: Option<Value> = None;
+    if !no_wait {
+        let wait_res = wait_vm_inner(paths, &lease, true, Some(spec.window_hint), None, timeout)?;
+        mapped_window = wait_res.get("window").cloned();
+    }
+
+    if json_out {
+        print_json(&json!({
+            "name": lease.name,
+            "app": spec.id,
+            "pid": pid,
+            "log_path": log_path,
+            "window": mapped_window,
+        }))
+    } else {
+        println!(
+            "Launched `{}` in VM `{}` (PID {pid}, log {log_path})",
+            spec.id, lease.name
+        );
+        Ok(())
+    }
+}
+
+fn vm_display_dimensions(paths: &LabPaths, lease: &VmLease) -> (u32, u32) {
+    if let Ok(st) = query_state_json(paths, lease) {
+        if let Some(m) = st["monitors"].as_array().and_then(|a| a.first()) {
+            let w = m["width"].as_u64().unwrap_or(0) as u32;
+            let h = m["height"].as_u64().unwrap_or(0) as u32;
+            if w > 0 && h > 0 {
+                return (w, h);
+            }
+        }
+    }
+    if let Some(ref res) = lease.resolution {
+        if let Ok((w, h)) = validate_resolution(res) {
+            return (w, h);
+        }
+    }
+    (1280, 800)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn screenshot_vm_inner(
+    paths: &LabPaths,
+    lease: &VmLease,
+    out_path: Option<&Path>,
+    grid: bool,
+    crop: Option<&str>,
+    window: Option<&str>,
+    diff_baseline: Option<&Path>,
+    diff_out: Option<&Path>,
+) -> Result<(PathBuf, usize, &'static str, Option<DiffReport>)> {
     let dest = match out_path {
         Some(p) => {
             if let Some(parent) = p.parent() {
@@ -919,17 +2278,56 @@ fn screenshot_vm(
         None => default_capture_path(paths, "vm", &lease.name)?,
     };
 
-    let out = ssh_run(paths, &lease, "grim -")?;
-    let png_bytes = if out.status.success() && !out.stdout.is_empty() {
-        out.stdout
+    // Try Wayland `grim` inside guest first (cleanest compositor capture); fall back to QMP framebuffer
+    // screendump automatically (works on UEFI, Limine, Plymouth, kmscon installer, and greeter!).
+    let (mut png_bytes, source) =
+        match guest_run(paths, lease, "grim -", false, Duration::from_secs(15)) {
+            Ok(out) if out.exit_code == 0 && !out.stdout.is_empty() => (out.stdout, "grim"),
+            _ => {
+                let inst_dir = paths.vm_instances_dir().join(&lease.name);
+                fs::create_dir_all(&inst_dir)?;
+                let tmp_ppm = inst_dir.join("screendump.ppm");
+                let bytes =
+                    qmp::screendump_png(lease.qmp_port, &tmp_ppm, &tool_path_arg(&tmp_ppm))?;
+                (bytes, "qmp")
+            }
+        };
+
+    if let Some(win_needle) = window {
+        let st = query_state_json(paths, lease)?;
+        let Some(c) = find_hypr_window(&st, win_needle) else {
+            bail!(
+                "no Hyprland window matching {:?} found for --window crop",
+                win_needle
+            );
+        };
+        let x = c["at"][0].as_u64().unwrap_or(0) as u32;
+        let y = c["at"][1].as_u64().unwrap_or(0) as u32;
+        let ww = c["size"][0].as_u64().unwrap_or(0) as u32;
+        let hh = c["size"][1].as_u64().unwrap_or(0) as u32;
+        if ww > 0 && hh > 0 {
+            png_bytes = crop_png(&png_bytes, x, y, ww, hh)?;
+        }
+    } else if let Some(rect_str) = crop {
+        let (x, y, w, h) = parse_crop_rect(rect_str)?;
+        png_bytes = crop_png(&png_bytes, x, y, w, h)?;
+    }
+
+    let diff_report = if let Some(base_path) = diff_baseline {
+        let base_bytes = fs::read(base_path)
+            .with_context(|| format!("failed to read baseline PNG {}", base_path.display()))?;
+        let (report, visual) = diff_png(&base_bytes, &png_bytes, 2, diff_out.is_some())?;
+        if let (Some(dp), Some(vis_bytes)) = (diff_out, visual) {
+            if let Some(parent) = dp.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(dp, vis_bytes)?;
+        }
+        Some(report)
     } else {
-        qmp_screendump_png(paths, &lease).with_context(|| {
-            format!(
-                "grim failed inside VM `{}` ({})",
-                lease.name,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )
-        })?
+        None
     };
 
     let final_bytes = if grid {
@@ -939,152 +2337,202 @@ fn screenshot_vm(
     };
     fs::write(&dest, &final_bytes)?;
 
-    if json {
-        print_json(&serde_json::json!({
+    Ok((dest, final_bytes.len(), source, diff_report))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn screenshot_vm(
+    paths: &LabPaths,
+    name: &str,
+    out_path: Option<&Path>,
+    grid: bool,
+    crop: Option<&str>,
+    window: Option<&str>,
+    diff_baseline: Option<&Path>,
+    diff_out: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
+    let lease = load_active_lease(paths, name)?;
+    let (dest, bytes_len, source, diff_report) = screenshot_vm_inner(
+        paths,
+        &lease,
+        out_path,
+        grid,
+        crop,
+        window,
+        diff_baseline,
+        diff_out,
+    )?;
+
+    if json_out {
+        print_json(&json!({
             "name": lease.name,
             "path": dest.display().to_string(),
-            "bytes": final_bytes.len(),
-            "grid": grid
+            "bytes": bytes_len,
+            "source": source,
+            "grid": grid,
+            "diff": diff_report,
         }))
     } else {
         println!("{}", dest.display());
+        if let Some(ref rep) = diff_report {
+            println!(
+                "Diff vs baseline: {} changed pixel(s) ({:.2}%), identical={}",
+                rep.changed_pixels, rep.diff_percent, rep.identical
+            );
+        }
         Ok(())
     }
 }
 
-fn read_qmp_reply(reader: &mut BufReader<TcpStream>, line: &mut String) -> Result<String> {
-    for _ in 0..32 {
-        line.clear();
-        let n = reader.read_line(line)?;
-        if n == 0 {
-            bail!("QMP connection closed unexpectedly");
-        }
-        if !line.contains("\"event\"") {
-            return Ok(line.clone());
-        }
-    }
-    bail!("QMP returned too many asynchronous events without a command reply")
+#[allow(clippy::too_many_arguments)]
+fn click_vm_inner(
+    paths: &LabPaths,
+    lease: &VmLease,
+    x: Option<u32>,
+    y: Option<u32>,
+    text: Option<&str>,
+    role: Option<&str>,
+    button: MouseButton,
+    double: bool,
+) -> Result<Value> {
+    let (tx, ty, matched_widget) = if let Some(label) = text {
+        let tree = query_ui_tree_vm(paths, lease, Some(label), role, None, false, 50)?;
+        let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
+        let text_low = label.trim().to_ascii_lowercase();
+        let chosen = nodes
+            .into_iter()
+            .filter(|n| n.get("center").and_then(Value::as_array).is_some())
+            .max_by_key(|n| {
+                let name_low = n["name"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+                let has_actions = n["actions"]
+                    .as_array()
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+                (name_low == text_low, has_actions)
+            })
+            .with_context(|| format!("no visible widget matching text={label:?} role={role:?}"))?;
+        let cx = chosen["center"][0].as_u64().unwrap_or(0) as u32;
+        let cy = chosen["center"][1].as_u64().unwrap_or(0) as u32;
+        (cx, cy, Some(chosen))
+    } else if let (Some(px), Some(py)) = (x, y) {
+        (px, py, None)
+    } else {
+        bail!("provide pixel coordinates `<x> <y>` or `--text <label>`");
+    };
+
+    let (w, h) = vm_display_dimensions(paths, lease);
+    qmp::pointer_click(lease.qmp_port, tx, ty, w, h, button, double)?;
+
+    Ok(json!({
+        "action": if double { "double-click" } else { "click" },
+        "x": tx,
+        "y": ty,
+        "button": button.as_str(),
+        "monitor": [w, h],
+        "transport": "qmp-hid",
+        "widget": matched_widget,
+    }))
 }
 
-fn qmp_send_command(qmp_port: u16, command_json: &str) -> Result<String> {
-    if qmp_port == 0 {
-        bail!("invalid QMP port 0");
-    }
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, qmp_port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-        .with_context(|| format!("failed to connect to QMP at {addr}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    let _ = reader.read_line(&mut line)?; // QMP greeting
-    stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n")?;
-    let _ = read_qmp_reply(&mut reader, &mut line)?;
-    stream.write_all(format!("{command_json}\n").as_bytes())?;
-    read_qmp_reply(&mut reader, &mut line)
-}
-
-fn qmp_screendump_png(paths: &LabPaths, lease: &VmLease) -> Result<Vec<u8>> {
-    let inst_dir = paths.vm_instances_dir().join(&lease.name);
-    fs::create_dir_all(&inst_dir)?;
-    let tmp_ppm = inst_dir.join("screendump.ppm");
-    let cmd = serde_json::json!({
-        "execute": "screendump",
-        "arguments": { "filename": tool_path_arg(&tmp_ppm) }
-    })
-    .to_string();
-    let reply = qmp_send_command(lease.qmp_port, &cmd)?;
-    if reply.contains("\"error\"") {
-        bail!("QMP screendump failed: {}", reply.trim());
-    }
-    let raw = fs::read(&tmp_ppm).context("QMP screendump did not produce a PPM file")?;
-    let _ = fs::remove_file(&tmp_ppm);
-    ppm_p6_to_png(&raw)
-}
-
-fn ppm_p6_to_png(ppm: &[u8]) -> Result<Vec<u8>> {
-    // Parse binary PPM (P6 <width> <height> <maxval>\n<rgb bytes>)
-    let mut pos = 0usize;
-    let mut tokens: Vec<String> = Vec::new();
-    while tokens.len() < 4 && pos < ppm.len() {
-        while pos < ppm.len() && ppm[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos < ppm.len() && ppm[pos] == b'#' {
-            while pos < ppm.len() && ppm[pos] != b'\n' {
-                pos += 1;
-            }
-            continue;
-        }
-        let start = pos;
-        while pos < ppm.len() && !ppm[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if start < pos {
-            tokens.push(String::from_utf8_lossy(&ppm[start..pos]).to_string());
-        }
-    }
-    if tokens.len() < 4 || tokens[0] != "P6" {
-        bail!("unsupported QMP screendump format (expected P6 PPM)");
-    }
-    if pos < ppm.len() && ppm[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    let width: u32 = tokens[1].parse()?;
-    let height: u32 = tokens[2].parse()?;
-    let rgb = &ppm[pos..];
-    let expected = (width as usize) * (height as usize) * 3;
-    if rgb.len() < expected {
-        bail!("truncated PPM screendump");
-    }
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, width, height);
-        enc.set_color(png::ColorType::Rgb);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut w = enc.write_header()?;
-        w.write_image_data(&rgb[..expected])?;
-    }
-    Ok(out)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn click_vm(
+    paths: &LabPaths,
+    name: &str,
+    x: Option<u32>,
+    y: Option<u32>,
+    text: Option<&str>,
+    role: Option<&str>,
+    button: MouseButton,
+    double: bool,
+    json_out: bool,
+) -> Result<()> {
+    let lease = load_active_lease(paths, name)?;
+    let res = click_vm_inner(paths, &lease, x, y, text, role, button, double)?;
+    if json_out {
+        print_json(&res)
+    } else {
+        println!(
+            "Sent {} ({}) at ({}, {}) to VM `{}`",
+            res["action"].as_str().unwrap_or("click"),
+            button.as_str(),
+            res["x"].as_u64().unwrap_or(0),
+            res["y"].as_u64().unwrap_or(0),
+            lease.name
+        );
+        Ok(())
+    }
+}
+
+fn move_vm(paths: &LabPaths, name: &str, x: u32, y: u32, json_out: bool) -> Result<()> {
+    let lease = load_active_lease(paths, name)?;
+    let (w, h) = vm_display_dimensions(paths, &lease);
+    qmp::pointer_move(lease.qmp_port, x, y, w, h)?;
+    if json_out {
+        print_json(&json!({ "action": "move", "x": x, "y": y, "monitor": [w, h] }))
+    } else {
+        println!("Moved pointer to ({x}, {y}) in VM `{}`", lease.name);
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drag_vm(
+    paths: &LabPaths,
+    name: &str,
+    x1: u32,
+    y1: u32,
+    x2: u32,
+    y2: u32,
+    button: MouseButton,
+    steps: u32,
+    json_out: bool,
+) -> Result<()> {
+    let lease = load_active_lease(paths, name)?;
+    let (w, h) = vm_display_dimensions(paths, &lease);
+    qmp::pointer_drag(lease.qmp_port, x1, y1, x2, y2, w, h, button, steps)?;
+    if json_out {
+        print_json(&json!({
+            "action": "drag",
+            "from": [x1, y1],
+            "to": [x2, y2],
+            "button": button.as_str(),
+            "steps": steps,
+        }))
+    } else {
+        println!(
+            "Dragged ({x1}, {y1}) -> ({x2}, {y2}) in VM `{}`",
+            lease.name
+        );
+        Ok(())
+    }
+}
+
+fn scroll_vm(
     paths: &LabPaths,
     name: &str,
     x: u32,
     y: u32,
-    button: MouseButton,
-    double: bool,
-    json: bool,
+    delta: f64,
+    json_out: bool,
 ) -> Result<()> {
     let lease = load_active_lease(paths, name)?;
-    let action = if double { "double-click" } else { "click" };
-    // Prefer kanso-wl-pointer if installed in guest, otherwise hyprctl movecursor + wlrctl/ydotool.
-    let remote = format!(
-        "if command -v kanso-wl-pointer >/dev/null 2>&1; then \
-           read -r W H < <(hyprctl -j monitors | python3 -c 'import json,sys; m=json.load(sys.stdin)[0]; print(m[\"width\"], m[\"height\"])'); \
-           kanso-wl-pointer {action} {x} {y} \"$W\" \"$H\" {}; \
-         else \
-           hyprctl dispatch movecursor {x} {y}; \
-         fi",
-        button.as_str()
-    );
-    let out = ssh_run(paths, &lease, &remote)?;
-    if !out.status.success() {
-        bail!("VM click failed: {}", String::from_utf8_lossy(&out.stderr));
-    }
-    if json {
-        print_json(
-            &serde_json::json!({ "action": action, "x": x, "y": y, "button": button.as_str() }),
-        )
+    let (w, h) = vm_display_dimensions(paths, &lease);
+    qmp::pointer_scroll(lease.qmp_port, x, y, w, h, delta)?;
+    if json_out {
+        print_json(&json!({ "action": "scroll", "x": x, "y": y, "delta": delta }))
     } else {
-        println!("Sent {action} at ({x}, {y}) to VM `{}`", lease.name);
+        println!("Scrolled {delta} at ({x}, {y}) in VM `{}`", lease.name);
         Ok(())
     }
 }
 
-fn key_vm(paths: &LabPaths, name: &str, combo: &str, json: bool) -> Result<()> {
-    let lease = load_active_lease(paths, name)?;
+fn key_vm_inner(paths: &LabPaths, lease: &VmLease, combo: &str) -> Result<Value> {
+    // Hardware HID via QMP works in UEFI, kmscon installer, greetd login, AND Hyprland.
+    if qmp::send_key_combo(lease.qmp_port, combo).is_ok() {
+        return Ok(json!({ "action": "key", "combo": combo, "transport": "qmp-hid" }));
+    }
+    // Fallback to Wayland `wtype` for XKB-only keysyms not mapped in QMP qcodes.
     let wtype_args = combo_to_wtype_args(combo)?;
     let cmd = format!(
         "wtype {}",
@@ -1094,27 +2542,49 @@ fn key_vm(paths: &LabPaths, name: &str, combo: &str, json: bool) -> Result<()> {
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let out = ssh_run(paths, &lease, &cmd)?;
-    if !out.status.success() {
+    let out = guest_run(paths, lease, &cmd, false, Duration::from_secs(10))?;
+    if out.exit_code != 0 {
         bail!("VM key failed: {}", String::from_utf8_lossy(&out.stderr));
     }
-    if json {
-        print_json(&serde_json::json!({ "action": "key", "combo": combo }))
+    Ok(json!({ "action": "key", "combo": combo, "transport": "wtype" }))
+}
+
+fn key_vm(paths: &LabPaths, name: &str, combo: &str, json_out: bool) -> Result<()> {
+    let lease = load_active_lease(paths, name)?;
+    let res = key_vm_inner(paths, &lease, combo)?;
+    if json_out {
+        print_json(&res)
     } else {
         println!("Sent key `{combo}` to VM `{}`", lease.name);
         Ok(())
     }
 }
 
-fn type_vm(paths: &LabPaths, name: &str, text: &str, json: bool) -> Result<()> {
-    let lease = load_active_lease(paths, name)?;
+fn type_vm_inner(paths: &LabPaths, lease: &VmLease, text: &str) -> Result<Value> {
     let cmd = format!("wtype -- {}", shell_quote(text));
-    let out = ssh_run(paths, &lease, &cmd)?;
-    if !out.status.success() {
-        bail!("VM type failed: {}", String::from_utf8_lossy(&out.stderr));
+    if let Ok(out) = guest_run(paths, lease, &cmd, false, Duration::from_secs(15)) {
+        if out.exit_code == 0 {
+            return Ok(json!({
+                "action": "type",
+                "length": text.chars().count(),
+                "transport": "wtype",
+            }));
+        }
     }
-    if json {
-        print_json(&serde_json::json!({ "action": "type", "length": text.len() }))
+    // Fallback to hardware HID typing for pre-login TTY / kmscon installer / greeter!
+    qmp::type_ascii(lease.qmp_port, text)?;
+    Ok(json!({
+        "action": "type",
+        "length": text.chars().count(),
+        "transport": "qmp-hid",
+    }))
+}
+
+fn type_vm(paths: &LabPaths, name: &str, text: &str, json_out: bool) -> Result<()> {
+    let lease = load_active_lease(paths, name)?;
+    let res = type_vm_inner(paths, &lease, text)?;
+    if json_out {
+        print_json(&res)
     } else {
         println!(
             "Typed {} character(s) into VM `{}`",
@@ -1125,10 +2595,229 @@ fn type_vm(paths: &LabPaths, name: &str, text: &str, json: bool) -> Result<()> {
     }
 }
 
-pub fn terminate_lease(paths: &LabPaths, lease: &VmLease) {
-    let _ = qmp_send_command(lease.qmp_port, "{\"execute\":\"quit\"}");
+fn batch_vm(
+    paths: &LabPaths,
+    name: &str,
+    file: Option<&Path>,
+    steps_inline: Option<&str>,
+    json_out: bool,
+) -> Result<()> {
+    let lease = load_active_lease(paths, name)?;
+    let raw = if let Some(path) = file {
+        fs::read_to_string(path)
+            .with_context(|| format!("failed to read batch file {}", path.display()))?
+    } else if let Some(s) = steps_inline {
+        s.to_string()
+    } else {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    };
+
+    let steps = parse_batch_steps(&raw).context("failed to parse batch steps JSON")?;
+    let mut results = Vec::with_capacity(steps.len());
+    let (w, h) = vm_display_dimensions(paths, &lease);
+
+    for (idx, step) in steps.into_iter().enumerate() {
+        let res = match step {
+            BatchStep::Click {
+                x,
+                y,
+                text,
+                role,
+                button,
+                double,
+            } => click_vm_inner(
+                paths,
+                &lease,
+                x,
+                y,
+                text.as_deref(),
+                role.as_deref(),
+                parse_mouse_button(&button)?,
+                double,
+            )?,
+            BatchStep::Move { x, y } => {
+                qmp::pointer_move(lease.qmp_port, x, y, w, h)?;
+                json!({ "action": "move", "x": x, "y": y })
+            }
+            BatchStep::Drag {
+                x1,
+                y1,
+                x2,
+                y2,
+                button,
+                steps,
+            } => {
+                let btn = parse_mouse_button(&button)?;
+                qmp::pointer_drag(lease.qmp_port, x1, y1, x2, y2, w, h, btn, steps)?;
+                json!({ "action": "drag", "from": [x1, y1], "to": [x2, y2] })
+            }
+            BatchStep::Scroll { x, y, delta, .. } => {
+                qmp::pointer_scroll(lease.qmp_port, x, y, w, h, delta)?;
+                json!({ "action": "scroll", "x": x, "y": y, "delta": delta })
+            }
+            BatchStep::Key { combo } => key_vm_inner(paths, &lease, &combo)?,
+            BatchStep::Type { text } => type_vm_inner(paths, &lease, &text)?,
+            BatchStep::Wait {
+                window,
+                text,
+                stable: _,
+                ms,
+                timeout,
+            } => {
+                let r = if window.is_some() || text.is_some() {
+                    wait_vm_inner(
+                        paths,
+                        &lease,
+                        true,
+                        window.as_deref(),
+                        text.as_deref(),
+                        timeout,
+                    )?
+                } else {
+                    json!({ "ok": true })
+                };
+                if ms > 0 {
+                    thread::sleep(Duration::from_millis(ms));
+                }
+                r
+            }
+            BatchStep::Screenshot {
+                out,
+                grid,
+                crop,
+                window,
+                diff,
+            } => {
+                let (dest, bytes, source, rep) = screenshot_vm_inner(
+                    paths,
+                    &lease,
+                    out.as_deref().map(Path::new),
+                    grid,
+                    crop.as_deref(),
+                    window.as_deref(),
+                    diff.as_deref().map(Path::new),
+                    None,
+                )?;
+                json!({
+                    "action": "screenshot",
+                    "path": dest.display().to_string(),
+                    "bytes": bytes,
+                    "source": source,
+                    "diff": rep,
+                })
+            }
+            BatchStep::UiTree { query, role } => query_ui_tree_vm(
+                paths,
+                &lease,
+                query.as_deref(),
+                role.as_deref(),
+                None,
+                false,
+                100,
+            )?,
+            BatchStep::State => query_state_json(paths, &lease)?,
+            BatchStep::Theme { theme, mode } => {
+                let mut cmd = format!(
+                    "bash /usr/lib/kanso/scripts/switch_theme.sh {}",
+                    shell_quote(&theme)
+                );
+                if let Some(ref m) = mode {
+                    cmd.push_str(&format!(" --mode {}", shell_quote(m)));
+                }
+                let out = guest_run(paths, &lease, &cmd, false, Duration::from_secs(30))?;
+                json!({ "action": "theme", "exit_code": out.exit_code })
+            }
+            BatchStep::Exec { cmd } => {
+                let joined = cmd
+                    .iter()
+                    .map(|s| shell_quote(s))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let out = guest_run(paths, &lease, &joined, false, Duration::from_secs(60))?;
+                json!({
+                    "action": "exec",
+                    "exit_code": out.exit_code,
+                    "stdout": String::from_utf8_lossy(&out.stdout),
+                    "stderr": String::from_utf8_lossy(&out.stderr),
+                })
+            }
+        };
+        results.push(json!({ "step": idx, "result": res }));
+    }
+
+    if json_out {
+        print_json(&json!({ "name": lease.name, "steps_run": results.len(), "results": results }))
+    } else {
+        println!(
+            "Completed {} batch step(s) in VM `{}`.",
+            results.len(),
+            lease.name
+        );
+        Ok(())
+    }
+}
+
+fn logs_vm(
+    paths: &LabPaths,
+    name: &str,
+    app: Option<&str>,
+    journal: Option<&str>,
+    qemu_log: bool,
+    tail: usize,
+    json_out: bool,
+) -> Result<()> {
+    let lease = load_active_lease(paths, name)?;
+    let text = if qemu_log {
+        let log_path = paths.vm_instances_dir().join(&lease.name).join("qemu.log");
+        let raw = fs::read_to_string(&log_path).unwrap_or_default();
+        let lines: Vec<&str> = raw.lines().collect();
+        let start = lines.len().saturating_sub(tail);
+        lines[start..].join("\n") + "\n"
+    } else if let Some(unit) = journal {
+        let cmd = format!(
+            "journalctl -u {} -n {tail} --no-pager 2>&1 || journalctl --user -u {} -n {tail} --no-pager 2>&1",
+            shell_quote(unit),
+            shell_quote(unit)
+        );
+        let out = guest_run(paths, &lease, &cmd, true, Duration::from_secs(15))?;
+        String::from_utf8_lossy(&out.stdout).to_string()
+    } else if let Some(app_name) = app {
+        let clean_app = validate_name(app_name)?;
+        let cmd = format!(
+            "tail -n {tail} {} 2>/dev/null || echo '(no log for {clean_app})'",
+            shell_quote(&format!("/tmp/kanso-lab-logs/{clean_app}.log"))
+        );
+        let out = guest_run(paths, &lease, &cmd, false, Duration::from_secs(15))?;
+        String::from_utf8_lossy(&out.stdout).to_string()
+    } else {
+        let cmd = format!(
+            "for f in /tmp/kanso-lab-logs/*.log; do [ -f \"$f\" ] || continue; echo \"=== $(basename \"$f\") ===\"; tail -n {tail} \"$f\"; done; \
+             echo '=== hyprctl configerrors ==='; hyprctl configerrors 2>/dev/null || true"
+        );
+        let out = guest_run(paths, &lease, &cmd, false, Duration::from_secs(15))?;
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    if json_out {
+        print_json(&json!({
+            "name": lease.name,
+            "app": app,
+            "journal": journal,
+            "qemu": qemu_log,
+            "log": text,
+        }))
+    } else {
+        print!("{text}");
+        Ok(())
+    }
+}
+
+fn stop_qemu_process(lease: &VmLease) {
+    let _ = qmp::quit(lease.qmp_port);
     if pid_alive(lease.pid) {
-        std::thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(200));
     }
     #[cfg(unix)]
     {
@@ -1136,7 +2825,7 @@ pub fn terminate_lease(paths: &LabPaths, lease: &VmLease) {
             let _ = Command::new("kill")
                 .args(["-TERM", &lease.pid.to_string()])
                 .status();
-            std::thread::sleep(Duration::from_millis(300));
+            thread::sleep(Duration::from_millis(300));
             if pid_alive(lease.pid) {
                 let _ = Command::new("kill")
                     .args(["-KILL", &lease.pid.to_string()])
@@ -1152,12 +2841,123 @@ pub fn terminate_lease(paths: &LabPaths, lease: &VmLease) {
                 .status();
         }
     }
+}
+
+fn reset_vm(
+    paths: &LabPaths,
+    name: &str,
+    wait_ready: bool,
+    wait_desktop: bool,
+    timeout: u64,
+    json_out: bool,
+) -> Result<()> {
+    let mut lease = load_active_lease(paths, name)?;
+    let rt = ensure_vm_ready(true)?;
+    let (width, height) = lease
+        .resolution
+        .as_deref()
+        .and_then(|r| validate_resolution(r).ok())
+        .unwrap_or((1280, 800));
+
+    stop_qemu_process(&lease);
+
+    let inst_dir = paths.vm_instances_dir().join(&lease.name);
+    let _ = fs::remove_file(inst_dir.join("sync-manifest.json"));
+    let _ = fs::remove_file(&lease.overlay_disk);
+    let _ = fs::remove_file(&lease.ovmf_vars);
+
+    let qemu_img = rt.qemu_img_bin.to_string_lossy().into_owned();
+    if lease.iso_path.is_some() {
+        run_checked(
+            &qemu_img,
+            &[
+                "create",
+                "-f",
+                "qcow2",
+                &tool_path_arg(&lease.overlay_disk),
+                "20G",
+            ],
+        )?;
+        fs::copy(&rt.ovmf_vars, &lease.ovmf_vars)?;
+    } else {
+        let golden_disk = paths.vm_golden_disk();
+        let golden_vars = paths.vm_golden_ovmf_vars();
+        if !golden_disk.is_file() || !golden_vars.is_file() {
+            bail!("golden VM image missing at {}", golden_disk.display());
+        }
+        run_checked(
+            &qemu_img,
+            &[
+                "create",
+                "-f",
+                "qcow2",
+                "-b",
+                &tool_path_arg(&golden_disk),
+                "-F",
+                "qcow2",
+                &tool_path_arg(&lease.overlay_disk),
+            ],
+        )?;
+        fs::copy(&golden_vars, &lease.ovmf_vars)?;
+    }
+
+    let pid = spawn_vm_process(
+        &rt,
+        &inst_dir,
+        &lease.overlay_disk,
+        &lease.ovmf_vars,
+        lease.ram_mb,
+        lease.cpus,
+        width,
+        height,
+        lease.ssh_port,
+        lease.vnc_port,
+        lease.qmp_port,
+        lease.qga_port,
+        lease.iso_path.as_deref(),
+        lease.live_mode,
+    )?;
+    lease.pid = pid;
+    lease.last_used_unix = now_unix();
+    save_lease(paths, &lease)?;
+
+    let ready_info = if wait_ready {
+        Some(wait_vm_inner(
+            paths,
+            &lease,
+            wait_desktop,
+            None,
+            None,
+            timeout,
+        )?)
+    } else {
+        None
+    };
+
+    if json_out {
+        print_json(&json!({
+            "name": lease.name,
+            "reset": true,
+            "pid": lease.pid,
+            "ready": ready_info,
+        }))
+    } else {
+        println!(
+            "Reset VM `{}` onto a fresh CoW overlay (new PID {})",
+            lease.name, lease.pid
+        );
+        Ok(())
+    }
+}
+
+pub fn terminate_lease(paths: &LabPaths, lease: &VmLease) {
+    stop_qemu_process(lease);
     let _ = fs::remove_file(paths.vm_leases_dir().join(format!("{}.json", lease.name)));
     let _ = fs::remove_dir_all(paths.vm_instances_dir().join(&lease.name));
 }
 
-fn release(paths: &LabPaths, name: Option<&str>, all: bool, json: bool) -> Result<()> {
-    let leases = load_leases(paths)?;
+fn release(paths: &LabPaths, name: Option<&str>, all: bool, json_out: bool) -> Result<()> {
+    let leases = load_leases_fast(paths)?;
     let mut released = Vec::new();
     if all {
         for st in leases {
@@ -1176,8 +2976,8 @@ fn release(paths: &LabPaths, name: Option<&str>, all: bool, json: bool) -> Resul
         bail!("specify a VM <name> or pass --all");
     }
 
-    if json {
-        print_json(&serde_json::json!({ "released": released }))
+    if json_out {
+        print_json(&json!({ "released": released }))
     } else if released.is_empty() {
         println!("No active VM leases.");
         Ok(())
@@ -1187,14 +2987,16 @@ fn release(paths: &LabPaths, name: Option<&str>, all: bool, json: bool) -> Resul
     }
 }
 
-fn list_vms(paths: &LabPaths, json: bool) -> Result<()> {
+fn list_vms(paths: &LabPaths, json_out: bool) -> Result<()> {
     let leases = load_leases(paths)?;
     let golden_ready = paths.vm_golden_disk().is_file() && paths.vm_golden_ovmf_vars().is_file();
+    let golden_meta = load_golden_meta(paths);
 
-    if json {
+    if json_out {
         return print_json(&VmListOutput {
             golden_ready,
             golden_disk: paths.vm_golden_disk().display().to_string(),
+            golden_meta,
             leases,
         });
     }
@@ -1208,19 +3010,27 @@ fn list_vms(paths: &LabPaths, json: bool) -> Result<()> {
         },
         paths.vm_golden_disk().display()
     );
+    if let Some(ref meta) = golden_meta {
+        println!(
+            "  ISO={}  unattended={}  qga={}  autologin={}",
+            meta.iso_name, meta.unattended, meta.qga_ready, meta.autologin_ready
+        );
+    }
     if leases.is_empty() {
         println!("No active VM leases.");
         return Ok(());
     }
     for st in leases {
         println!(
-            "  {:<18} {:<8} PID={:<7} SSH=127.0.0.1:{:<5} VNC=127.0.0.1:{:<5} QMP=127.0.0.1:{}",
+            "  {:<18} {:<8} QGA={:<5} RAM={:<4}M PID={:<7} QGA_PORT={:<5} QMP={:<5} VNC={}",
             st.lease.name,
             if st.running { "running" } else { "stopped" },
+            if st.qga_ready { "ok" } else { "wait" },
+            st.lease.ram_mb,
             st.lease.pid,
-            st.lease.ssh_port,
-            st.lease.vnc_port,
+            st.lease.qga_port,
             st.lease.qmp_port,
+            st.lease.vnc_port,
         );
     }
     Ok(())
@@ -1229,17 +3039,6 @@ fn list_vms(paths: &LabPaths, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn converts_ppm_p6_to_valid_png() {
-        let mut ppm = b"P6\n2 2\n255\n".to_vec();
-        ppm.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
-        let png_bytes = ppm_p6_to_png(&ppm).unwrap();
-        let dec = png::Decoder::new(std::io::Cursor::new(&png_bytes));
-        let reader = dec.read_info().unwrap();
-        assert_eq!(reader.info().width, 2);
-        assert_eq!(reader.info().height, 2);
-    }
 
     #[test]
     fn selects_hypervisor_backend_and_qemu_args() {

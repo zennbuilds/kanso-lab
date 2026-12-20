@@ -25,13 +25,14 @@ RUN wayland-scanner client-header \
         -lwayland-client -lm \
         -o /usr/local/bin/kanso-wl-pointer
 
-# Stage 2: lean runtime-only headless Wayland + GTK4 sandbox.
-# Runs in parallel on Linux, macOS, Windows, and cloud runners without /dev/kvm or /dev/dri.
+# Stage 2: lean runtime-only headless Wayland + GTK4 + AT-SPI2 sandbox.
+# Runs in parallel on Linux, macOS (incl. Apple Silicon), Windows, and cloud runners without /dev/kvm or /dev/dri.
 FROM archlinux:base
 
 LABEL org.opencontainers.image.source="https://github.com/zennbuilds/kanso-lab" \
-      org.opencontainers.image.description="Headless Wayland + GTK4 sandbox for Kanso OS" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.description="Headless Wayland + GTK4 + AT-SPI2 sandbox for Kanso OS" \
+      org.opencontainers.image.licenses="MIT" \
+      org.kanso.lab.schema="2"
 
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
@@ -40,13 +41,19 @@ RUN set -e; \
     for attempt in 1 2; do \
         pacman -Syu --noconfirm --needed \
             adwaita-icon-theme \
+            adwaita-icon-theme-legacy \
+            at-spi2-core \
             cairo \
             dbus \
+            desktop-file-utils \
             gdk-pixbuf2 \
+            git \
             grim \
             gtk4 \
             gtk4-layer-shell \
             hicolor-icon-theme \
+            inter-font \
+            jq \
             libadwaita \
             noto-fonts \
             pango \
@@ -55,6 +62,8 @@ RUN set -e; \
             python-cairo \
             python-gobject \
             python-pillow \
+            ripgrep \
+            ruff \
             sway \
             ttf-dejavu \
             wayland \
@@ -70,12 +79,24 @@ RUN set -e; \
     rm -rf /var/cache/pacman/pkg/*
 
 COPY --from=builder /usr/local/bin/kanso-wl-pointer /usr/local/bin/kanso-wl-pointer
+COPY ui_tree.py /usr/local/bin/kanso-ui-tree
+RUN chmod 755 /usr/local/bin/kanso-ui-tree
+
+# Provide standard Kanso OS CLI launchers inside the sandbox.
+RUN printf '%s\n' '#!/usr/bin/env bash' 'set -Eeuo pipefail' 'exec /usr/lib/kanso/scripts/desktop_menu.sh "$@"' > /usr/local/bin/kanso-settings \
+    && printf '%s\n' '#!/usr/bin/env bash' 'set -Eeuo pipefail' 'exec /usr/bin/python /usr/lib/kanso/scripts/kanso_cli.py "$@"' > /usr/local/bin/kanso \
+    && printf '%s\n' '#!/usr/bin/env bash' 'set -Eeuo pipefail' 'exec /usr/bin/python /usr/lib/kanso/scripts/kanso_store.py "$@"' > /usr/local/bin/kanso-store \
+    && printf '%s\n' '#!/usr/bin/env bash' 'set -Eeuo pipefail' 'exec /usr/bin/python /usr/lib/kanso/scripts/kanso_welcome.py "$@"' > /usr/local/bin/kanso-welcome \
+    && printf '%s\n' '#!/usr/bin/env bash' 'set -Eeuo pipefail' 'exec /usr/lib/kanso/scripts/task_manager.sh "$@"' > /usr/local/bin/kanso-task-manager \
+    && printf '%s\n' '#!/usr/bin/env bash' 'set -Eeuo pipefail' 'exec /usr/bin/python /usr/lib/kanso/scripts/cua_access.py "$@"' > /usr/local/bin/kanso-cua \
+    && chmod 755 /usr/local/bin/kanso*
 
 RUN useradd -m -s /bin/bash lab \
     && mkdir -p /usr/lib/kanso/scripts /usr/lib/kanso/libexec /usr/lib/kanso/themes \
                 /usr/share/kanso/settings /usr/share/kanso/themes /usr/share/kanso/wallpapers \
-                /usr/share/kanso/shell /usr/share/kanso/icons /usr/share/kanso/catalog \
-                /usr/share/kanso/brand /workspace \
+                /usr/share/kanso/assets /usr/share/kanso/manifests /usr/share/kanso/shell \
+                /usr/share/kanso/icons /usr/share/kanso/catalog /usr/share/kanso/brand \
+                /usr/share/kanso/agent-skills /workspace \
     && chown -R lab:lab /usr/lib/kanso /usr/share/kanso /workspace
 
 COPY entrypoint.sh /usr/local/bin/kanso-lab-entrypoint.sh
