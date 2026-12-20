@@ -393,10 +393,11 @@ mod tests {
                 let mut polls = 0usize;
                 loop {
                     buf.clear();
-                    let n = reader.read_until(b'\n', &mut buf).unwrap();
-                    if n == 0 {
-                        break;
-                    }
+                    let n = match reader.read_until(b'\n', &mut buf) {
+                        Ok(n) if n > 0 => n,
+                        _ => break,
+                    };
+                    let _ = n;
                     let slice = if let Some(pos) = buf.iter().rposition(|&b| b == QGA_SENTINEL) {
                         &buf[pos + 1..]
                     } else {

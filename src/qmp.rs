@@ -590,7 +590,7 @@ mod tests {
                 let _ = sock.flush();
                 let mut reader = BufReader::new(sock.try_clone().unwrap());
                 let mut line = String::new();
-                while reader.read_line(&mut line).unwrap() > 0 {
+                while matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
                     let v: Value = serde_json::from_str(&line).unwrap();
                     let cmd = v["execute"].as_str().unwrap().to_string();
                     received_cmds.push(cmd);
