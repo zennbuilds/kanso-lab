@@ -1712,8 +1712,8 @@ async function apiPost(path, body) {
 function escapeHints(viewer) {
   if (viewer === "spice") {
     return [
-      ["Hover top edge", "Fullscreen bar (Leave Fullscreen / Close)"],
-      ["Shift + F11", "Toggle fullscreen"],
+      ["[ ] or Shift + F11", "Fullscreen with hover bar (not Alt+F10)"],
+      ["Close window (×)", "Shuts down Kanso OS cleanly"],
       ["Shift + F12", "Release mouse & keys"]
     ];
   }

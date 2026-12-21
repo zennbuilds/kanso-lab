@@ -23,7 +23,7 @@ use crate::util::{
     pick_free_port, print_json, prompt_line, prompt_yes_no, run_checked, shell_quote,
 };
 
-pub const DEFAULT_RESOLUTION: &str = "1600x900";
+pub const DEFAULT_RESOLUTION: &str = "1920x1080";
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/zennbuilds/kanso-os/releases?per_page=10";
 pub const PAGES_ORIGIN: &str = "https://kanso-os.pages.dev";
@@ -2523,7 +2523,8 @@ fn print_friendly_launch_summary(spec: &QemuLaunchSpec, keyboard: &str) {
     println!("  Window & escape controls:");
     match spec.viewer {
         ResolvedViewer::Spice => {
-            println!("    Fullscreen & Exit:   Hover top edge for the toolbar, or Shift+F11");
+            println!("    Fullscreen & Exit:   Click [ ] or Shift+F11 (hover top edge to exit; avoid Alt+F10)");
+            println!("    Shut down cleanly:   Close the window (×) or click Stop in the launcher");
             println!("    Release mouse/keys:  Shift+F12 (or move cursor out of window)");
         }
         ResolvedViewer::Gtk => {
@@ -3041,8 +3042,8 @@ mod tests {
             title: "Kanso OS Live".to_string(),
             cpus: 4,
             ram_mb: 4096,
-            width: 1600,
-            height: 900,
+            width: 1920,
+            height: 1080,
             ovmf_code: PathBuf::from("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
             ovmf_vars: PathBuf::from("/tmp/OVMF_VARS.fd"),
             iso_path: PathBuf::from("/tmp/kanso-os-0.1.0-beta.2-x86_64.iso"),
@@ -3076,7 +3077,7 @@ mod tests {
         // Intel i915-safe graphics (NEVER virtio-vga-gl or gtk,gl=on) + visible menubar
         assert!(args
             .windows(2)
-            .any(|w| w == ["-device", "virtio-vga,edid=on,xres=1600,yres=900"]));
+            .any(|w| w == ["-device", "virtio-vga,edid=on,xres=1920,yres=1080"]));
         assert!(args.windows(2).any(|w| w == ["-vga", "none"]));
         assert!(args.windows(2).any(|w| {
             w == [
