@@ -1141,6 +1141,37 @@ pub fn resolve_latest_iso_release() -> Result<IsoRelease> {
         .context("could not find an official Kanso OS ISO URL in release metadata")
 }
 
+/// Turn raw `curl` download failures (especially HTTP 503/404 during rollouts or offline errors)
+/// into plain-English messages suitable for non-technical users.
+pub fn format_curl_download_error(exit_code: Option<i32>, stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    for code in [503u16, 502, 504] {
+        let needle = format!("error: {code}");
+        if trimmed.contains(&needle) {
+            return format!(
+                "The Kanso OS download server is temporarily unavailable (HTTP {code}). A new release may still be rolling out — please try again later."
+            );
+        }
+    }
+    if trimmed.contains("error: 404") {
+        return "The Kanso OS download file was not found on the server (HTTP 404). A new release may still be rolling out — please try again later.".to_string();
+    }
+    if matches!(exit_code, Some(6) | Some(7)) {
+        return "Could not reach the Kanso OS download server. Please check your internet connection and try again later.".to_string();
+    }
+    if exit_code == Some(22) && trimmed.is_empty() {
+        return "The Kanso OS download server returned an error. A new release may still be rolling out — please try again later.".to_string();
+    }
+    if trimmed.is_empty() {
+        format!(
+            "Download failed (curl exit {:?}). Please try again later.",
+            exit_code
+        )
+    } else {
+        format!("Download failed: {trimmed}")
+    }
+}
+
 fn download_file_with_progress(url: &str, dest: &Path) -> Result<()> {
     if command_exists("curl") {
         let dest_str = dest.display().to_string();
@@ -1166,9 +1197,9 @@ fn download_file_with_progress(url: &str, dest: &Path) -> Result<()> {
             if retry.success() {
                 return Ok(());
             }
-            bail!("download failed (curl exit {:?})", retry.code());
+            bail!("{}", format_curl_download_error(retry.code(), ""));
         }
-        bail!("download failed (curl exit {:?})", status.code());
+        bail!("{}", format_curl_download_error(status.code(), ""));
     }
 
     #[cfg(target_os = "windows")]
@@ -1421,18 +1452,18 @@ where
                     std::thread::sleep(Duration::from_millis(250));
                 };
                 if !retry_status.success() {
-                    bail!("download failed (curl exit {:?})", retry_status.code());
+                    let mut err = String::new();
+                    if let Some(mut se) = retry.stderr.take() {
+                        let _ = se.read_to_string(&mut err);
+                    }
+                    bail!("{}", format_curl_download_error(retry_status.code(), &err));
                 }
             } else {
                 let mut err = String::new();
                 if let Some(mut se) = child.stderr.take() {
                     let _ = se.read_to_string(&mut err);
                 }
-                bail!(
-                    "download failed (curl exit {:?}): {}",
-                    status.code(),
-                    err.trim()
-                );
+                bail!("{}", format_curl_download_error(status.code(), &err));
             }
         }
     }
@@ -3281,5 +3312,25 @@ const LATEST = {
 
         // kanso-try uninstall / reclaimable_bytes must NOT claim or delete kanso-lab's ISO.
         assert_eq!(reclaimable_bytes(&try_paths), 0);
+    }
+
+    #[test]
+    fn formats_friendly_curl_http_and_network_errors() {
+        let e503 = format_curl_download_error(
+            Some(22),
+            "curl: (22) The requested URL returned error: 503",
+        );
+        assert!(e503.contains("HTTP 503"));
+        assert!(e503.contains("try again later"));
+
+        let e404 = format_curl_download_error(
+            Some(22),
+            "curl: (22) The requested URL returned error: 404",
+        );
+        assert!(e404.contains("HTTP 404"));
+        assert!(e404.contains("try again later"));
+
+        let offline = format_curl_download_error(Some(6), "Could not resolve host");
+        assert!(offline.contains("internet connection"));
     }
 }

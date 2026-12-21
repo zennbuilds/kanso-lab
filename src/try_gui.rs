@@ -1136,6 +1136,13 @@ const INDEX_HTML: &str = r##"<!doctype html>
     background: var(--ok);
     flex-shrink: 0;
   }
+  .dl-icon {
+    width: 15px;
+    height: 15px;
+    color: var(--accent);
+    flex-shrink: 0;
+    display: block;
+  }
   .dot-live {
     width: 9px;
     height: 9px;
@@ -1675,7 +1682,7 @@ function render() {
         </div>
       `}
     `;
-    footer.innerHTML = `<button class="link-btn danger" onclick="openModal('uninstall')">Uninstall</button>`;
+    footer.innerHTML = `<button class="link-btn danger" onclick="openModal('uninstall')">Uninstall Kanso Try</button>`;
     return;
   }
 
@@ -1730,7 +1737,9 @@ function render() {
 
       <div class="meta-row">
         <div class="meta-pill">
-          <span class="dot-ok"></span>
+          ${state.cached_iso_size_label
+            ? `<span class="dot-ok"></span>`
+            : `<svg class="dl-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.25v7.5"/><path d="M5 7.25 8 10.25l3-3"/><path d="M2.75 12.75h10.5"/></svg>`}
           <span>${esc(readyText)}</span>
         </div>
         <label class="kb-wrap">
@@ -1748,8 +1757,8 @@ function render() {
   }
 
   const uninstallText = state.reclaimable_bytes > 0
-    ? `Uninstall (${state.reclaimable_label})`
-    : "Uninstall";
+    ? `Uninstall Kanso Try (${state.reclaimable_label})`
+    : "Uninstall Kanso Try";
   footer.innerHTML = `
     <button class="link-btn" onclick="openModal('advanced')">Advanced</button>
     <span>·</span>
