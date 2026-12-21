@@ -36,7 +36,7 @@ KANSO_TRY_FROM_SOURCE=1 ./try.sh
 
 What `kanso-try` gives you out of the box:
 - **Zero-prompt Live boot** — Automatically downloads and verifies the latest official Kanso OS ISO, applies your detected keyboard layout, and boots straight into the live desktop.
-- **Smooth window & top bar on every OS** — Hardware acceleration (`kvm` / `whpx` / `hvf`), SPICE + `virt-viewer` on Linux (live window resizing, clipboard sharing, hover fullscreen bar), QEMU GTK (`View` / `Machine` top bar) on Windows and Linux fallback, and native Cocoa menu bar on macOS.
+- **Smooth window & fullscreen top bar on every OS** — Hardware acceleration (`kvm` / `whpx` / `hvf`), SPICE + `virt-viewer` on Linux and Windows (hover fullscreen exit bar, live aspect-preserving window resize via `spice-vdagent`, and clipboard sharing), and native Cocoa hover menu bar on macOS.
 - **Minimal footprint & clean uninstall** — No persistent VM disks or desktop icons. When you finish trying Kanso OS, click **Uninstall** (or run `kanso-try uninstall`) to remove the cached ISO, binary, PATH entry, and optionally only the tools that `kanso-try` installed.
 
 Common commands (100% synced between GUI and CLI):

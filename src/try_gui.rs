@@ -12,17 +12,19 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 
 use crate::cidata::{normalize_keyboard, SUPPORTED_KEYBOARDS};
-use crate::doctor::{find_ovmf_pair, find_qemu_tool};
+use crate::doctor::{find_ovmf_pair, find_qemu_tool, find_remote_viewer};
 use crate::try_vm::{
-    check_host_accel, detect_qemu_install_plan, detect_tracked_tool_removal_plan, discover_isos,
-    download_iso_release_with_progress, effective_keyboard, gui_install_command, host_cpus,
-    launch_live_with_hook, reclaimable_bytes, recommended_try_cpus, recommended_try_ram_mb,
-    record_installed_tools, resolve_host_viewer, resolve_latest_iso_release, send_qmp_command,
-    uninstall_with_paths, DownloadProgress, HostAccelStatus, InstallPlan, IsoRelease,
-    ResolvedViewer, ToolSnapshot, TryPaths, TryState, TryUninstallArgs, ViewerMode,
-    DEFAULT_RESOLUTION, KANSO_DOWNLOAD_URL, KANSO_SHORTCUTS,
+    check_host_accel, detect_missing_tools_install_plan, detect_tracked_tool_removal_plan,
+    discover_isos, download_iso_release_with_progress, effective_keyboard, gui_install_command,
+    host_cpus, launch_live_with_hook, qemu_has_spice, reclaimable_bytes, recommended_try_cpus,
+    recommended_try_ram_mb, record_installed_tools, resolve_host_viewer,
+    resolve_latest_iso_release, send_qmp_command, uninstall_with_paths, DownloadProgress,
+    HostAccelStatus, InstallPlan, IsoRelease, ResolvedViewer, ToolSnapshot, TryPaths, TryState,
+    TryUninstallArgs, ViewerMode, DEFAULT_RESOLUTION, KANSO_DOWNLOAD_URL, KANSO_SHORTCUTS,
 };
-use crate::util::{command_exists, format_bytes, host_ram_mb};
+#[cfg(target_os = "linux")]
+use crate::util::command_exists;
+use crate::util::{format_bytes, host_ram_mb};
 
 /// Official Kanso OS logo (`kanso-os/assets/brand/kanso-logo.svg`), served at `/icon.svg`.
 pub const KANSO_ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Kanso OS">
@@ -120,6 +122,7 @@ struct GuiStatusSnapshot {
     qemu_ready: bool,
     ovmf_ready: bool,
     tools_ready: bool,
+    viewer_ready: bool,
     virt_viewer_installed: bool,
     default_viewer: ResolvedViewer,
     install_plan: Option<InstallPlan>,
@@ -224,12 +227,18 @@ fn build_snapshot(state: &ServerState) -> GuiStatusSnapshot {
     let qemu_ready = find_qemu_tool("qemu-system-x86_64").is_some();
     let ovmf_ready = find_ovmf_pair().is_some();
     let tools_ready = qemu_ready && ovmf_ready;
-    let virt_viewer_installed = command_exists("remote-viewer");
+    let virt_viewer_installed = find_remote_viewer().is_some();
+    let wants_virt_viewer = cfg!(any(target_os = "linux", target_os = "windows"));
+    let viewer_ready = if wants_virt_viewer {
+        virt_viewer_installed || (tools_ready && !qemu_has_spice())
+    } else {
+        true
+    };
     let default_viewer = resolve_host_viewer(ViewerMode::Auto).unwrap_or(ResolvedViewer::Sdl);
-    let install_plan = if tools_ready {
+    let install_plan = if tools_ready && viewer_ready {
         None
     } else {
-        detect_qemu_install_plan()
+        detect_missing_tools_install_plan(!tools_ready, !viewer_ready)
     };
     let saved_state = TryState::load(&state.paths);
     let tracked_removal = detect_tracked_tool_removal_plan(&saved_state);
@@ -245,6 +254,7 @@ fn build_snapshot(state: &ServerState) -> GuiStatusSnapshot {
         qemu_ready,
         ovmf_ready,
         tools_ready,
+        viewer_ready,
         virt_viewer_installed,
         default_viewer,
         install_plan,
@@ -613,14 +623,19 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<ServerState>, port: u16)
                     &serde_json::json!({ "error": "Another task is already running." }),
                 );
             }
-            let Some(plan) = detect_qemu_install_plan() else {
+            let missing_core =
+                find_qemu_tool("qemu-system-x86_64").is_none() || find_ovmf_pair().is_none();
+            let missing_vv = cfg!(any(target_os = "linux", target_os = "windows"))
+                && find_remote_viewer().is_none()
+                && (missing_core || qemu_has_spice());
+            let Some(plan) = detect_missing_tools_install_plan(missing_core, missing_vv) else {
                 return write_json(
                     &mut stream,
                     "400 Bad Request",
                     &serde_json::json!({ "error": "No automatic package installer was detected on this system." }),
                 );
             };
-            start_install_tools_job(Arc::clone(state), plan);
+            start_install_tools_job(Arc::clone(state), plan, missing_core);
             write_json(
                 &mut stream,
                 "202 Accepted",
@@ -736,14 +751,14 @@ fn kill_pid(pid: u32) {
     }
 }
 
-fn start_install_tools_job(state: Arc<ServerState>, plan: InstallPlan) {
+fn start_install_tools_job(state: Arc<ServerState>, plan: InstallPlan, require_core_tools: bool) {
     {
         let mut job = state.job.lock().unwrap();
         *job = JobState {
             kind: "install_tools".to_string(),
             active: true,
             phase: "installing".to_string(),
-            message: format!("Installing required tools via {}...", plan.label),
+            message: format!("Installing tools via {}...", plan.label),
             ..Default::default()
         };
     }
@@ -759,7 +774,10 @@ fn start_install_tools_job(state: Arc<ServerState>, plan: InstallPlan) {
         let err_msg = match outcome {
             Ok(out) if out.status.success() => {
                 let _ = record_installed_tools(&state.paths, before);
-                if find_qemu_tool("qemu-system-x86_64").is_some() && find_ovmf_pair().is_some() {
+                if !require_core_tools
+                    || (find_qemu_tool("qemu-system-x86_64").is_some()
+                        && find_ovmf_pair().is_some())
+                {
                     None
                 } else {
                     Some("Installation finished, but QEMU or UEFI firmware was not detected yet. Try reopening kanso-try.".to_string())
@@ -1437,6 +1455,7 @@ let state = null;
 let modal = null; // null | "advanced" | "uninstall"
 let advanced = { ram_mb: null, cpus: null, viewer: "auto", fullscreen: false, local_iso: "" };
 let removeDepsChecked = false;
+let skipViewerPrompt = false;
 let stoppingSent = false;
 let lastScreenKey = "";
 
@@ -1477,28 +1496,28 @@ async function apiPost(path, body) {
 function escapeHints(viewer) {
   if (viewer === "spice") {
     return [
-      ["Shift + F12", "Release mouse & keys"],
-      ["Hover top edge", "Fullscreen, send keys, or close"],
-      ["Drag corners", "Resizes desktop live"]
+      ["Hover top edge", "Fullscreen bar (Leave Fullscreen / Close)"],
+      ["Shift + F11", "Toggle fullscreen"],
+      ["Shift + F12", "Release mouse & keys"]
     ];
   }
   if (viewer === "cocoa") {
     return [
-      ["Ctrl + Alt + G", "Release mouse & keys"],
-      ["Top bar → View", "Enter or exit fullscreen"],
-      ["Top bar → Machine", "Quit Kanso OS"]
+      ["Hover top edge", "Slide down macOS menu bar (Exit / Quit)"],
+      ["Ctrl + Cmd + F", "Toggle fullscreen"],
+      ["Ctrl + Alt + G", "Release mouse & keys"]
     ];
   }
   if (viewer === "sdl") {
     return [
-      ["Ctrl + Alt + G", "Release mouse & keys"],
-      ["Ctrl + Alt + F", "Toggle fullscreen"]
+      ["Ctrl + Alt + F", "Exit or toggle fullscreen"],
+      ["Ctrl + Alt + G", "Release mouse & keys"]
     ];
   }
   return [
+    ["Ctrl + Alt + F", "Exit or toggle fullscreen"],
     ["Ctrl + Alt + G", "Release mouse & keys"],
-    ["Ctrl + Alt + F", "Toggle fullscreen"],
-    ["Top bar → View / Machine", "Fullscreen or Quit"]
+    ["Top bar → View / Machine", "Fullscreen or Quit (windowed)"]
   ];
 }
 
@@ -1618,29 +1637,42 @@ function render() {
 
   stoppingSent = false;
 
-  // Step 1: Setup screen (only if QEMU or OVMF is missing)
-  if (!state.tools_ready) {
+  // Step 1: Setup screen (QEMU/OVMF missing, OR Virt-Viewer missing on Linux/Windows)
+  if (!state.tools_ready || (!state.viewer_ready && !skipViewerPrompt)) {
     const plan = state.install_plan;
-    const subtitle = state.os === "linux"
-      ? "Kanso OS opens in a temporary window using QEMU and a tiny display viewer. Nothing on your PC is changed."
-      : "Kanso OS opens in a temporary window using QEMU. Nothing on your PC is changed.";
+    const viewerOnly = state.tools_ready && !state.viewer_ready;
+    const heading = viewerOnly ? "Add the display viewer" : "One quick step";
+    const subtitle = viewerOnly
+      ? "Install Virt-Viewer for a hover fullscreen bar (Exit Fullscreen / Close), live window resizing, and clipboard sharing."
+      : (state.os === "linux" || state.os === "windows"
+          ? "Kanso OS opens in a temporary window using QEMU and Virt-Viewer (for fullscreen exit bar and live resizing). Nothing on your PC is changed."
+          : "Kanso OS opens in a temporary window using QEMU. Nothing on your PC is changed.");
+    const btnText = viewerOnly ? "Install Virt-Viewer" : "Install tools";
     app.innerHTML = `
       <div class="brand">
         <img class="logo" src="/icon.svg" alt="Kanso OS" />
-        <h1>One quick step</h1>
+        <h1>${esc(heading)}</h1>
         <p class="sub">${esc(subtitle)}</p>
       </div>
       ${plan ? `
-        <button class="btn btn-primary" onclick="installTools()">Install tools</button>
+        <div class="btn-stack">
+          <button class="btn btn-primary" onclick="installTools()">${esc(btnText)}</button>
+          ${viewerOnly ? `<button class="btn btn-secondary" onclick="skipViewer()">Skip and use basic window</button>` : ""}
+        </div>
         <details>
           <summary>Show command</summary>
           <div class="cmd-box">${esc(plan.display_command)}</div>
         </details>
       ` : `
         <div class="notice">
-          Please install QEMU and UEFI firmware (OVMF), then click refresh below.
+          ${viewerOnly
+            ? "Install Virt-Viewer for a hover fullscreen bar and live resizing, or continue with the basic window."
+            : "Please install QEMU and UEFI firmware (OVMF), then click Check again."}
         </div>
-        <button class="btn btn-primary" onclick="poll()">Check again</button>
+        <div class="btn-stack">
+          <button class="btn btn-primary" onclick="poll()">Check again</button>
+          ${viewerOnly ? `<button class="btn btn-secondary" onclick="skipViewer()">Continue with basic window</button>` : ""}
+        </div>
       `}
     `;
     footer.innerHTML = `<button class="link-btn danger" onclick="openModal('uninstall')">Uninstall</button>`;
@@ -1838,6 +1870,12 @@ async function setKeyboard(code) {
 async function installTools() {
   lastScreenKey = "";
   try { await apiPost("/api/install-tools"); poll(); } catch (e) { alert(e.message); }
+}
+
+function skipViewer() {
+  skipViewerPrompt = true;
+  lastScreenKey = "";
+  render();
 }
 
 async function launchVm() {
