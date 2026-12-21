@@ -333,6 +333,7 @@ pub fn run(paths: &LabPaths, action: &VmCommand, json_out: bool) -> Result<()> {
             interactive,
             gui,
             skip_finalize,
+            keep_iso,
             timeout_mins,
             force,
             allow_tcg,
@@ -346,6 +347,7 @@ pub fn run(paths: &LabPaths, action: &VmCommand, json_out: bool) -> Result<()> {
             *interactive || *gui,
             *gui,
             *skip_finalize,
+            *keep_iso,
             *timeout_mins,
             *force,
             *allow_tcg,
@@ -609,14 +611,19 @@ fn ensure_ssh_key(paths: &LabPaths) -> Result<(PathBuf, Option<String>)> {
 }
 
 /// Resolve an ISO for `vm init`: explicit `--iso`, `--iso-url`, cached local ISO, or auto-download latest release.
+/// Returns `(iso_path, owned_by_kanso_lab)` where `owned_by_kanso_lab` is true only when the ISO
+/// lives in `kanso-lab`'s own ISO cache (so it can be safely removed after `base.qcow2` is built
+/// without touching user-supplied `--iso` files, `~/Downloads`, or `kanso-try`'s cache).
 fn resolve_init_iso(
     paths: &LabPaths,
     iso: Option<&Path>,
     iso_url: Option<&str>,
     json_out: bool,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, bool)> {
     if let Some(p) = iso {
-        return fs::canonicalize(p).with_context(|| format!("ISO file not found: {}", p.display()));
+        let abs =
+            fs::canonicalize(p).with_context(|| format!("ISO file not found: {}", p.display()))?;
+        return Ok((abs, false));
     }
 
     let dl_paths = TryPaths {
@@ -642,9 +649,10 @@ fn resolve_init_iso(
             println!("Downloading Kanso OS ISO from {url}...");
         }
         let mut progress = IsoProgressPrinter::new(!json_out);
-        return download_iso_release_with_progress(&dl_paths, &release, |prog| {
+        let path = download_iso_release_with_progress(&dl_paths, &release, |prog| {
             progress.update(&prog);
-        });
+        })?;
+        return Ok((path, true));
     }
 
     // Check existing caches before downloading.
@@ -662,7 +670,8 @@ fn resolve_init_iso(
                 first.source_label
             );
         }
-        return Ok(first.path.clone());
+        let owned = first.source_label == "kanso-lab cache";
+        return Ok((first.path.clone(), owned));
     }
 
     // Download and SHA-256 verify latest official Kanso OS ISO automatically.
@@ -676,9 +685,32 @@ fn resolve_init_iso(
         );
     }
     let mut progress = IsoProgressPrinter::new(!json_out);
-    download_iso_release_with_progress(&dl_paths, &release, |prog| {
+    let path = download_iso_release_with_progress(&dl_paths, &release, |prog| {
         progress.update(&prog);
-    })
+    })?;
+    Ok((path, true))
+}
+
+/// Remove a kanso-lab-owned installer ISO (and its `.sha256` sidecar), returning bytes freed.
+fn cleanup_owned_iso(iso_path: &Path) -> u64 {
+    let mut freed = 0u64;
+    if let Ok(meta) = fs::metadata(iso_path) {
+        if fs::remove_file(iso_path).is_ok() {
+            freed = freed.saturating_add(meta.len());
+        }
+    }
+    let mut sidecar = iso_path.as_os_str().to_os_string();
+    sidecar.push(".sha256");
+    let sidecar_path = PathBuf::from(sidecar);
+    if let Ok(meta) = fs::metadata(&sidecar_path) {
+        if fs::remove_file(&sidecar_path).is_ok() {
+            freed = freed.saturating_add(meta.len());
+        }
+    }
+    if let Some(parent) = iso_path.parent() {
+        let _ = fs::remove_dir(parent);
+    }
+    freed
 }
 
 /// Boot the freshly installed golden disk once with QGA enabled to configure passwordless autologin,
@@ -869,6 +901,7 @@ fn init_golden(
     interactive: bool,
     gui: bool,
     skip_finalize: bool,
+    keep_iso: bool,
     timeout_mins: u64,
     force: bool,
     allow_tcg: bool,
@@ -886,7 +919,7 @@ fn init_golden(
         );
     }
 
-    let iso_abs = resolve_init_iso(paths, iso, iso_url, json_out)?;
+    let (iso_abs, owned_iso) = resolve_init_iso(paths, iso, iso_url, json_out)?;
     let iso_name = iso_abs
         .file_name()
         .and_then(|s| s.to_str())
@@ -1121,14 +1154,28 @@ fn init_golden(
         serde_json::to_string_pretty(&meta)? + "\n",
     )?;
 
+    let iso_freed_bytes = if owned_iso && !keep_iso {
+        cleanup_owned_iso(&iso_abs)
+    } else {
+        0
+    };
+
     if json_out {
         print_json(&json!({
             "golden_disk": disk.display().to_string(),
             "ovmf_vars": vars.display().to_string(),
             "meta": meta,
+            "iso_removed": iso_freed_bytes > 0,
+            "iso_freed_bytes": iso_freed_bytes,
             "ready": true
         }))
     } else {
+        if iso_freed_bytes > 0 {
+            println!(
+                "Removed temporary installer ISO ({} freed; pass --keep-iso to keep it).",
+                format_bytes(iso_freed_bytes)
+            );
+        }
         println!(
             "Golden VM base image ready at {} (qga={}, autologin={})",
             disk.display(),
@@ -3318,5 +3365,23 @@ mod tests {
 
         fs::write(paths.vm_golden_meta(), "{}").unwrap();
         assert!(golden_ready(&paths));
+    }
+
+    #[test]
+    fn cleanup_owned_iso_removes_iso_and_sidecar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let iso_dir = tmp.path().join("iso");
+        fs::create_dir_all(&iso_dir).unwrap();
+        let iso = iso_dir.join("kanso-os-0.1.1-x86_64.iso");
+        let sha = iso_dir.join("kanso-os-0.1.1-x86_64.iso.sha256");
+        let sha_bytes = b"deadbeef  kanso-os-0.1.1-x86_64.iso\n";
+        fs::write(&iso, vec![0u8; 4096]).unwrap();
+        fs::write(&sha, sha_bytes).unwrap();
+
+        let freed = cleanup_owned_iso(&iso);
+        assert_eq!(freed, 4096 + sha_bytes.len() as u64);
+        assert!(!iso.exists());
+        assert!(!sha.exists());
+        assert!(!iso_dir.exists());
     }
 }

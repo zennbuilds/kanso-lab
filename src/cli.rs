@@ -413,6 +413,9 @@ pub enum VmCommand {
         /// Skip the post-install QGA finalize boot (autologin + idle-lock disable + kanso-ui-tree)
         #[arg(long)]
         skip_finalize: bool,
+        /// Keep the downloaded installer ISO cached after the golden image is built (deleted by default)
+        #[arg(long)]
+        keep_iso: bool,
         /// Maximum minutes to wait for unattended installation to power off
         #[arg(long, default_value_t = 25)]
         timeout_mins: u64,
