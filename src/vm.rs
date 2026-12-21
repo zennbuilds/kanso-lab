@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -9,9 +9,7 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::apps::{
-    format_app_cmd, parse_batch_steps, parse_mouse_button, resolve_kanso_app, BatchStep,
-};
+use crate::apps::{parse_batch_steps, parse_mouse_button, resolve_kanso_app, BatchStep};
 use crate::budget::{BudgetLock, ResourceBudget};
 use crate::cidata::{write_autoinstall_cidata_iso, write_try_live_cidata_iso, AutoinstallConfig};
 use crate::cli::{MouseButton, VmCommand};
@@ -30,11 +28,11 @@ use crate::sync::{
 };
 use crate::try_vm::{
     discover_isos_in_dirs, download_iso_release_with_progress, iso_filename_from_url,
-    resolve_latest_iso_release, IsoRelease, TryPaths,
+    resolve_latest_iso_release, DownloadProgress, IsoRelease, TryPaths,
 };
 use crate::util::{
-    combo_to_wtype_args, command_exists, pick_free_port, pick_free_port_at_least, pid_alive,
-    print_json, run_capture, run_checked, shell_quote,
+    combo_to_wtype_args, command_exists, format_bytes, pick_free_port, pick_free_port_at_least,
+    pid_alive, print_json, run_capture, run_checked, shell_quote,
 };
 
 const EMBEDDED_UI_TREE: &str = include_str!("../docker/ui_tree.py");
@@ -191,6 +189,137 @@ pub struct VmLeaseStatus {
 pub fn load_golden_meta(paths: &LabPaths) -> Option<GoldenMeta> {
     let raw = fs::read_to_string(paths.vm_golden_meta()).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+/// Returns true only when the golden image has actually been initialized (not left as an
+/// empty qcow2 stub from an aborted/failed `vm init` run).
+pub fn golden_ready(paths: &LabPaths) -> bool {
+    let disk = paths.vm_golden_disk();
+    let vars = paths.vm_golden_ovmf_vars();
+    if !disk.is_file() || !vars.is_file() {
+        return false;
+    }
+    if paths.vm_golden_meta().is_file() {
+        return true;
+    }
+    // Backwards compatibility with manually initialized golden images created before meta.json.
+    fs::metadata(&disk).map(|m| m.len()).unwrap_or(0) >= 16 * 1024 * 1024
+}
+
+fn cdrom_attach_args(id: &str, iso_path: &Path, bus: &str, raw_format: bool) -> [String; 4] {
+    let drive_opt = if raw_format {
+        format!(
+            "file={},if=none,id={id},media=cdrom,format=raw,readonly=on",
+            qemu_drive_path(iso_path)
+        )
+    } else {
+        format!(
+            "file={},if=none,id={id},media=cdrom,readonly=on",
+            qemu_drive_path(iso_path)
+        )
+    };
+    [
+        "-drive".to_string(),
+        drive_opt,
+        "-device".to_string(),
+        format!("ide-cd,drive={id},bus={bus}"),
+    ]
+}
+
+struct IsoProgressPrinter {
+    enabled: bool,
+    is_tty: bool,
+    started: Instant,
+    last_phase: String,
+    last_pct_bucket: i32,
+    on_bar_line: bool,
+}
+
+impl IsoProgressPrinter {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            is_tty: io::stderr().is_terminal(),
+            started: Instant::now(),
+            last_phase: String::new(),
+            last_pct_bucket: -1,
+            on_bar_line: false,
+        }
+    }
+
+    fn format_bar(bytes_done: u64, bytes_total: Option<u64>, elapsed_secs: f64) -> String {
+        let speed = if elapsed_secs >= 0.25 && bytes_done > 0 {
+            format!(
+                "  {}/s",
+                format_bytes((bytes_done as f64 / elapsed_secs) as u64)
+            )
+        } else {
+            String::new()
+        };
+        if let Some(total) = bytes_total.filter(|&t| t > 0) {
+            let ratio = (bytes_done as f64 / total as f64).clamp(0.0, 1.0);
+            let width = 28usize;
+            let filled = ((ratio * width as f64).round() as usize).min(width);
+            let bar = format!("{}{}", "#".repeat(filled), "-".repeat(width - filled));
+            format!(
+                "  [{bar}] {:5.1}%  {} / {}{speed}",
+                ratio * 100.0,
+                format_bytes(bytes_done),
+                format_bytes(total),
+            )
+        } else {
+            format!("  Downloading...  {}{speed}", format_bytes(bytes_done))
+        }
+    }
+
+    fn update(&mut self, prog: &DownloadProgress) {
+        if !self.enabled {
+            return;
+        }
+        let mut err = io::stderr().lock();
+        if prog.phase == "downloading" {
+            if self.last_phase != "downloading" {
+                self.started = Instant::now();
+                self.last_phase = "downloading".into();
+                self.last_pct_bucket = -1;
+            }
+            let elapsed = self.started.elapsed().as_secs_f64();
+            let line = Self::format_bar(prog.bytes_done, prog.bytes_total, elapsed);
+            if self.is_tty {
+                let _ = write!(err, "\r\x1b[2K{line}");
+                let _ = err.flush();
+                self.on_bar_line = true;
+            } else {
+                let bucket = prog
+                    .bytes_total
+                    .filter(|&t| t > 0)
+                    .map(|t| ((prog.bytes_done.saturating_mul(10)) / t) as i32)
+                    .unwrap_or(0);
+                if bucket != self.last_pct_bucket {
+                    self.last_pct_bucket = bucket;
+                    let _ = writeln!(err, "{line}");
+                }
+            }
+            return;
+        }
+
+        if self.on_bar_line {
+            if let Some(total) = prog.bytes_total.filter(|&t| t > 0) {
+                let final_bar =
+                    Self::format_bar(total, Some(total), self.started.elapsed().as_secs_f64());
+                let _ = write!(err, "\r\x1b[2K{final_bar}\n");
+            } else {
+                let _ = writeln!(err);
+            }
+            let _ = err.flush();
+            self.on_bar_line = false;
+        }
+
+        if !prog.message.is_empty() && self.last_phase != prog.phase {
+            self.last_phase = prog.phase.clone();
+            let _ = writeln!(err, "  {}", prog.message);
+        }
+    }
 }
 
 pub fn run(paths: &LabPaths, action: &VmCommand, json_out: bool) -> Result<()> {
@@ -512,10 +641,9 @@ fn resolve_init_iso(
         if !json_out {
             println!("Downloading Kanso OS ISO from {url}...");
         }
+        let mut progress = IsoProgressPrinter::new(!json_out);
         return download_iso_release_with_progress(&dl_paths, &release, |prog| {
-            if !json_out && !prog.message.is_empty() {
-                eprintln!("  [iso] {}", prog.message);
-            }
+            progress.update(&prog);
         });
     }
 
@@ -547,10 +675,9 @@ fn resolve_init_iso(
             release.version, release.file_name
         );
     }
+    let mut progress = IsoProgressPrinter::new(!json_out);
     download_iso_release_with_progress(&dl_paths, &release, |prog| {
-        if !json_out && !prog.message.is_empty() {
-            eprintln!("  [iso] {}", prog.message);
-        }
+        progress.update(&prog);
     })
 }
 
@@ -752,7 +879,7 @@ fn init_golden(
     let disk = paths.vm_golden_disk();
     let vars = paths.vm_golden_ovmf_vars();
 
-    if disk.exists() && !force {
+    if golden_ready(paths) && !force {
         bail!(
             "golden image already exists at {} (pass --force to recreate it)",
             disk.display()
@@ -813,10 +940,15 @@ fn init_golden(
             println!(
                 "Running zero-touch unattended Kanso OS installation into golden base image..."
             );
-            println!("  ISO:  {}", iso_abs.display());
-            println!("  Disk: {} ({disk_gb} GiB)", disk.display());
-            println!("  Log:  {}", install_log.display());
-            println!("  VNC:  127.0.0.1:{vnc_port} (optional live view)");
+            println!("  ISO:       {}", iso_abs.display());
+            println!(
+                "  Disk:      {} (grows as needed, up to {disk_gb} GiB)",
+                disk.display()
+            );
+            println!("  Log:       {}", install_log.display());
+            println!(
+                "  Live view: vnc://127.0.0.1:{vnc_port} (optional — open in a VNC viewer to watch)"
+            );
         }
     }
 
@@ -849,13 +981,6 @@ fn init_golden(
             "file={},if=virtio,format=qcow2,discard=unmap,detect-zeroes=unmap,cache=writeback",
             qemu_drive_path(&disk)
         ),
-        "-drive",
-        &format!(
-            "file={},if=none,id=instiso,media=cdrom,readonly=on",
-            qemu_drive_path(&iso_abs)
-        ),
-        "-device",
-        "ide-cd,drive=instiso",
         "-device",
         "virtio-vga",
         "-vga",
@@ -865,17 +990,12 @@ fn init_golden(
         "-device",
         "virtio-net-pci,netdev=net0",
     ]);
+    cmd.args(cdrom_attach_args("instiso", &iso_abs, "ide.0", false));
 
     if !interactive {
+        cmd.arg("-no-reboot");
+        cmd.args(cdrom_attach_args("cidata", &cidata_iso, "ide.1", true));
         cmd.args([
-            "-no-reboot",
-            "-drive",
-            &format!(
-                "file={},if=none,id=cidata,media=cdrom,format=raw,readonly=on",
-                qemu_drive_path(&cidata_iso)
-            ),
-            "-device",
-            "ide-cd,drive=cidata",
             "-serial",
             &format!("file:{}", qemu_drive_path(&install_log)),
         ]);
@@ -926,7 +1046,9 @@ fn init_golden(
             .spawn()
             .context("failed to spawn QEMU for unattended install")?;
 
-        let deadline = Instant::now() + Duration::from_secs(timeout_mins.max(5) * 60);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(timeout_mins.max(5) * 60);
+        let is_tty = !json_out && io::stderr().is_terminal();
         let status = loop {
             if let Some(st) = child.try_wait()? {
                 break st;
@@ -934,17 +1056,48 @@ fn init_golden(
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = fs::remove_file(&cidata_iso);
+                let _ = fs::remove_file(&disk);
+                let _ = fs::remove_file(&vars);
+                if is_tty {
+                    eprintln!();
+                }
                 bail!(
                     "unattended Kanso OS installation timed out after {timeout_mins} minute(s). Check {}",
                     install_log.display()
                 );
             }
+            if is_tty {
+                let elapsed = started.elapsed().as_secs();
+                let disk_bytes = fs::metadata(&disk).map(|m| m.len()).unwrap_or(0);
+                let mut err = io::stderr().lock();
+                let _ = write!(
+                    err,
+                    "\r\x1b[2K  Installing Kanso OS... ({:02}m {:02}s · disk {})",
+                    elapsed / 60,
+                    elapsed % 60,
+                    format_bytes(disk_bytes),
+                );
+                let _ = err.flush();
+            }
             thread::sleep(Duration::from_secs(1));
         };
+        if is_tty {
+            eprintln!();
+        }
         let _ = fs::remove_file(&cidata_iso);
         if !status.success() {
+            let _ = fs::remove_file(&disk);
+            let _ = fs::remove_file(&vars);
+            let qemu_err = fs::read_to_string(&qemu_err_log).unwrap_or_default();
+            let err_hint = qemu_err
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| format!(": {}", l.trim()))
+                .unwrap_or_default();
             bail!(
-                "unattended installation QEMU exited with {:?} (see {} and {})",
+                "unattended installation QEMU exited with {:?}{err_hint} (see {} and {})",
                 status.code(),
                 install_log.display(),
                 qemu_err_log.display()
@@ -1142,29 +1295,12 @@ fn spawn_vm_process(
     ]);
 
     if let Some(iso_p) = iso_abs {
-        cmd.args([
-            "-boot",
-            "order=dc",
-            "-drive",
-            &format!(
-                "file={},if=none,id=liveiso,media=cdrom,readonly=on",
-                qemu_drive_path(iso_p)
-            ),
-            "-device",
-            "ide-cd,drive=liveiso",
-        ]);
+        cmd.args(["-boot", "order=dc"]);
+        cmd.args(cdrom_attach_args("liveiso", iso_p, "ide.0", false));
         if live_mode {
             let try_cidata = inst_dir.join("try-live-cidata.iso");
             write_try_live_cidata_iso(&try_cidata, "us")?;
-            cmd.args([
-                "-drive",
-                &format!(
-                    "file={},if=none,id=cidata,media=cdrom,format=raw,readonly=on",
-                    qemu_drive_path(&try_cidata)
-                ),
-                "-device",
-                "ide-cd,drive=cidata",
-            ]);
+            cmd.args(cdrom_attach_args("cidata", &try_cidata, "ide.1", true));
         }
     }
 
@@ -2195,10 +2331,14 @@ fn launch_vm_app(
     let lease = load_active_lease(paths, name)?;
     let spec = resolve_kanso_app(app, page, extra_args)?;
     let log_path = format!("/tmp/kanso-lab-logs/{}.log", spec.log_name);
-    let cmd_str = format_app_cmd(&spec.argv);
+    let argv_json = serde_json::to_string(&spec.argv)?;
     let script = format!(
-        "mkdir -p /tmp/kanso-lab-logs && nohup {cmd_str} > {log} 2>&1 < /dev/null & echo $!",
-        log = shell_quote(&log_path)
+        "mkdir -p /tmp/kanso-lab-logs && python3 -c {py} {argv} {log}",
+        py = shell_quote(
+            "import json, subprocess, sys; argv = json.loads(sys.argv[1]); log = open(sys.argv[2], 'ab'); p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True); print(p.pid)"
+        ),
+        argv = shell_quote(&argv_json),
+        log = shell_quote(&log_path),
     );
     let out = guest_run(paths, &lease, &script, false, Duration::from_secs(15))?;
     if out.exit_code != 0 {
@@ -3139,5 +3279,47 @@ mod tests {
                 "."
             ]
         );
+    }
+
+    #[test]
+    fn cdrom_attach_assigns_distinct_q35_ide_buses() {
+        let primary = cdrom_attach_args("instiso", Path::new("/tmp/kanso.iso"), "ide.0", false);
+        let cidata = cdrom_attach_args("cidata", Path::new("/tmp/cidata.iso"), "ide.1", true);
+        assert_eq!(primary[3], "ide-cd,drive=instiso,bus=ide.0");
+        assert_eq!(cidata[3], "ide-cd,drive=cidata,bus=ide.1");
+        assert!(cidata[1].contains("format=raw"));
+        assert!(!primary[1].contains("format=raw"));
+    }
+
+    #[test]
+    fn formats_iso_download_progress_bar() {
+        let bar = IsoProgressPrinter::format_bar(512 * 1024 * 1024, Some(1024 * 1024 * 1024), 4.0);
+        assert!(bar.contains("50.0%"), "bar was: {bar}");
+        assert!(
+            bar.contains("[##############--------------]"),
+            "bar was: {bar}"
+        );
+        assert!(bar.contains("/s"), "bar was: {bar}");
+
+        let unknown = IsoProgressPrinter::format_bar(10 * 1024 * 1024, None, 2.0);
+        assert!(unknown.contains("Downloading..."), "bar was: {unknown}");
+    }
+
+    #[test]
+    fn golden_ready_ignores_empty_stub_without_meta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = LabPaths {
+            config_dir: tmp.path().join("cfg"),
+            cache_dir: tmp.path().join("cache"),
+            bin_dir: tmp.path().join("bin"),
+            skill_dir: tmp.path().join("skill"),
+        };
+        fs::create_dir_all(paths.vm_golden_dir()).unwrap();
+        fs::write(paths.vm_golden_disk(), vec![0u8; 196_992]).unwrap();
+        fs::write(paths.vm_golden_ovmf_vars(), vec![0u8; 1024]).unwrap();
+        assert!(!golden_ready(&paths));
+
+        fs::write(paths.vm_golden_meta(), "{}").unwrap();
+        assert!(golden_ready(&paths));
     }
 }

@@ -326,7 +326,7 @@ pub fn collect_report(paths: &LabPaths) -> DoctorReport {
     let qemu_installed = find_qemu_tool("qemu-system-x86_64").is_some();
     let qemu_img_installed = find_qemu_tool("qemu-img").is_some();
     let ovmf_code = find_ovmf_pair().map(|(c, _)| c.display().to_string());
-    let golden_vm_ready = paths.vm_golden_disk().is_file() && paths.vm_golden_ovmf_vars().is_file();
+    let golden_vm_ready = vm::golden_ready(paths);
     let golden_vm_qga_ready = vm::load_golden_meta(paths).map(|m| m.qga_ready);
     let cfg = paths.load_config().ok().flatten();
     let effective_skill_dir = cfg

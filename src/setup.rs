@@ -297,7 +297,7 @@ pub fn run(paths: &LabPaths, args: &SetupArgs, json: bool) -> Result<()> {
     println!();
     println!("Kanso Lab setup complete:");
     println!(
-        "  Sandbox (headless Wayland): {}",
+        "  Sandbox (headless Wayland):  {}",
         if sandbox_enabled {
             "enabled"
         } else {
@@ -309,8 +309,7 @@ pub fn run(paths: &LabPaths, args: &SetupArgs, json: bool) -> Result<()> {
         if vm_enabled { "enabled" } else { "disabled" }
     );
     println!(
-        "  Agent skill ({}): {}",
-        result.skill_variant,
+        "  Agent skill:                 {}",
         result.skill_path.as_deref().unwrap_or("skipped")
     );
     println!("  Config saved:                {}", result.config_path);
