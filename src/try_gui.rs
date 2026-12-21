@@ -751,6 +751,163 @@ fn kill_pid(pid: u32) {
     }
 }
 
+/// Strip ANSI escape sequences from package-manager output lines.
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if let Some(next) = chars.next() {
+                if next == '[' {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Extract a clean progress status line and optional percentage (0..=100) from
+/// `pacman`, `apt-get`, `dnf`, `zypper`, `winget`, or `brew` output.
+pub fn parse_installer_progress_line(raw: &str) -> Option<(String, Option<u8>)> {
+    let cleaned = strip_ansi(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Ignore pure spinner frames (e.g. "-", "\", "|", "/").
+    if matches!(trimmed, "-" | "\\" | "|" | "/") {
+        return None;
+    }
+
+    // Parse explicit percentage like "68%" or " 68 %".
+    let mut percent: Option<u8> = None;
+    let bytes = trimmed.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'%' {
+            let mut end = i;
+            while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            let mut start = end;
+            while start > 0 && bytes[start - 1].is_ascii_digit() {
+                start -= 1;
+            }
+            if start < end {
+                if let Ok(val) = trimmed[start..end].parse::<u8>() {
+                    if val <= 100 {
+                        percent = Some(val);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: parse pacman-style step ratio like "(2/5)".
+    if percent.is_none() {
+        if let (Some(lp), Some(rp)) = (trimmed.find('('), trimmed.find(')')) {
+            if lp < rp {
+                if let Some((a, b)) = trimmed[lp + 1..rp].split_once('/') {
+                    if let (Ok(done), Ok(total)) =
+                        (a.trim().parse::<u64>(), b.trim().parse::<u64>())
+                    {
+                        if let Some(p) = done.saturating_mul(100).checked_div(total) {
+                            if done <= total {
+                                percent = Some(p.min(100) as u8);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let label = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '█' | '▒' | '░' | '▓' | '■' | '□' | '▁'..='▇'))
+        .collect::<String>();
+    let compact = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return percent.map(|p| (format!("Downloading ({p}%)..."), Some(p)));
+    }
+    let truncated = if compact.chars().count() > 72 {
+        let mut s: String = compact.chars().take(69).collect();
+        s.push_str("...");
+        s
+    } else {
+        compact
+    };
+    Some((truncated, percent))
+}
+
+fn read_stream_chunks<R: Read>(reader: R, mut on_line: impl FnMut(&str)) {
+    let mut buf = [0u8; 512];
+    let mut pending = Vec::new();
+    let mut reader = reader;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        if !pending.is_empty() {
+                            let s = String::from_utf8_lossy(&pending);
+                            on_line(&s);
+                            pending.clear();
+                        }
+                    } else if pending.len() < 4096 {
+                        pending.push(b);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !pending.is_empty() {
+        let s = String::from_utf8_lossy(&pending);
+        on_line(&s);
+    }
+}
+
+/// Convert verbose package-manager failures into short, actionable messages.
+pub fn format_installer_error(raw: &str, plan: &InstallPlan) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if plan.label.contains("Arch Linux")
+        && (lower.contains("failed retrieving file") || lower.contains("error: 404"))
+    {
+        return format!(
+            "Your Arch package database is out of date (mirrors returned 404 for older package versions). Run `sudo pacman -Syu` in your terminal to refresh it, then try again — or install directly with:\n{}",
+            plan.display_command
+        );
+    }
+    if lower.contains("dismissed")
+        || lower.contains("authentication agent")
+        || lower.contains("not authorized")
+    {
+        return "Permission request was cancelled. Click the button again to retry, or run the command manually in your terminal.".to_string();
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return format!(
+            "Installer did not finish. You can also run this command manually:\n{}",
+            plan.display_command
+        );
+    }
+    if trimmed.chars().count() > 400 {
+        let mut s: String = trimmed.chars().take(397).collect();
+        s.push_str("...");
+        s
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn start_install_tools_job(state: Arc<ServerState>, plan: InstallPlan, require_core_tools: bool) {
     {
         let mut job = state.job.lock().unwrap();
@@ -766,33 +923,83 @@ fn start_install_tools_job(state: Arc<ServerState>, plan: InstallPlan, require_c
     std::thread::spawn(move || {
         let before = ToolSnapshot::capture();
         let (prog, cmd_args) = gui_install_command(&plan);
-        let outcome = Command::new(&prog)
+        let spawned = Command::new(&prog)
             .args(&cmd_args)
             .stdin(Stdio::null())
-            .output();
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
 
-        let err_msg = match outcome {
-            Ok(out) if out.status.success() => {
-                let _ = record_installed_tools(&state.paths, before);
-                if !require_core_tools
-                    || (find_qemu_tool("qemu-system-x86_64").is_some()
-                        && find_ovmf_pair().is_some())
-                {
-                    None
-                } else {
-                    Some("Installation finished, but QEMU or UEFI firmware was not detected yet. Try reopening kanso-try.".to_string())
+        let err_msg = match spawned {
+            Ok(mut child) => {
+                let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                let stdout_handle = child.stdout.take().map(|out| {
+                    let st = Arc::clone(&state);
+                    std::thread::spawn(move || {
+                        read_stream_chunks(out, |line| {
+                            if let Some((msg, pct)) = parse_installer_progress_line(line) {
+                                let mut job = st.job.lock().unwrap();
+                                job.message = msg;
+                                if let Some(p) = pct {
+                                    job.percent = Some(p);
+                                }
+                            }
+                        });
+                    })
+                });
+                let stderr_handle = child.stderr.take().map(|err| {
+                    let st = Arc::clone(&state);
+                    let lines = Arc::clone(&stderr_lines);
+                    std::thread::spawn(move || {
+                        read_stream_chunks(err, |line| {
+                            if let Some((msg, pct)) = parse_installer_progress_line(line) {
+                                let mut buf = lines.lock().unwrap();
+                                if buf.len() >= 12 {
+                                    buf.remove(0);
+                                }
+                                buf.push(msg.clone());
+                                let mut job = st.job.lock().unwrap();
+                                job.message = msg;
+                                if let Some(p) = pct {
+                                    job.percent = Some(p);
+                                }
+                            }
+                        });
+                    })
+                });
+
+                let status = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
                 }
-            }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                if stderr.is_empty() {
-                    Some(format!(
-                        "Installer exited with status {:?}. You can also run: {}",
-                        out.status.code(),
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+
+                match status {
+                    Ok(st) if st.success() => {
+                        let _ = record_installed_tools(&state.paths, before);
+                        if !require_core_tools
+                            || (find_qemu_tool("qemu-system-x86_64").is_some()
+                                && find_ovmf_pair().is_some())
+                        {
+                            None
+                        } else {
+                            Some("Installation finished, but QEMU or UEFI firmware was not detected yet. Try reopening kanso-try.".to_string())
+                        }
+                    }
+                    Ok(st) => {
+                        let tail = stderr_lines.lock().unwrap().join("\n");
+                        if st.code() == Some(126) || st.code() == Some(127) {
+                            Some(format_installer_error("authentication dismissed", &plan))
+                        } else {
+                            Some(format_installer_error(&tail, &plan))
+                        }
+                    }
+                    Err(e) => Some(format!(
+                        "Could not wait for installer ({e}). Run manually: {}",
                         plan.display_command
-                    ))
-                } else {
-                    Some(stderr)
+                    )),
                 }
             }
             Err(e) => Some(format!(
@@ -1245,6 +1452,8 @@ const INDEX_HTML: &str = r##"<!doctype html>
     line-height: 1.45;
     margin-bottom: 18px;
     word-break: break-word;
+    max-height: 180px;
+    overflow-y: auto;
   }
   .progress-track {
     width: 100%;
@@ -1566,33 +1775,58 @@ function render() {
   if (state.job && state.job.active) {
     const j = state.job;
     const isDl = j.phase === "downloading" && j.bytes_total;
-    const pct = isDl && j.percent != null ? j.percent : null;
+    const pct = j.percent != null ? j.percent : null;
     const title =
       j.kind === "install_tools" ? "Installing tools" :
       j.kind === "uninstall" ? "Cleaning up" :
       j.phase === "verifying" ? "Verifying download" :
       j.phase === "starting" ? "Opening Kanso OS" :
       "Downloading Kanso OS";
+    const sub = j.kind === "uninstall"
+      ? "Removing Kanso Try files..."
+      : "Your files and current OS stay completely untouched.";
     const leftMeta = isDl ? `${fmtBytes(j.bytes_done)} / ${fmtBytes(j.bytes_total)}` : (j.message || "Working...");
     const rightParts = [];
     if (pct != null) rightParts.push(pct + "%");
     if (j.speed_bps) rightParts.push(fmtBytes(j.speed_bps) + "/s");
     if (j.eta_secs != null) rightParts.push(fmtDuration(j.eta_secs) + " left");
     const rightMeta = rightParts.join(" · ");
-    app.innerHTML = `
-      <div class="brand">
-        <img class="logo" src="/icon.svg" alt="Kanso OS" />
-        <h1>${esc(title)}</h1>
-        <p class="sub">${j.kind === "uninstall" ? "Removing Kanso Try files..." : "Your files and current OS stay completely untouched."}</p>
-      </div>
-      <div class="progress-track">
-        <div class="progress-fill ${pct == null ? "indeterminate" : ""}" style="${pct != null ? "width:" + pct + "%" : ""}"></div>
-      </div>
-      <div class="progress-meta">
-        <span>${esc(leftMeta)}</span>
-        <span>${esc(rightMeta)}</span>
-      </div>
-    `;
+
+    const jobKey = `job:${j.kind}:${j.phase}`;
+    if (lastScreenKey !== jobKey) {
+      lastScreenKey = jobKey;
+      app.innerHTML = `
+        <div class="brand">
+          <img class="logo" src="/icon.svg" alt="Kanso OS" />
+          <h1 id="job-title">${esc(title)}</h1>
+          <p class="sub" id="job-sub">${esc(sub)}</p>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="job-fill"></div>
+        </div>
+        <div class="progress-meta">
+          <span id="job-left">${esc(leftMeta)}</span>
+          <span id="job-right">${esc(rightMeta)}</span>
+        </div>
+      `;
+    }
+    // Update progress bar & text in place so indeterminate CSS animation never resets on poll().
+    const fillEl = document.getElementById("job-fill");
+    const leftEl = document.getElementById("job-left");
+    const rightEl = document.getElementById("job-right");
+    if (fillEl) {
+      if (pct == null) {
+        if (!fillEl.classList.contains("indeterminate")) {
+          fillEl.classList.add("indeterminate");
+          fillEl.style.width = "";
+        }
+      } else {
+        fillEl.classList.remove("indeterminate");
+        fillEl.style.width = pct + "%";
+      }
+    }
+    if (leftEl) leftEl.textContent = leftMeta;
+    if (rightEl) rightEl.textContent = rightMeta;
     footer.innerHTML = "";
     return;
   }
@@ -1983,5 +2217,37 @@ mod tests {
         assert!(INDEX_HTML.contains("Window &amp; escape controls"));
         assert!(INDEX_HTML.contains("Try in Kanso OS"));
         assert!(INDEX_HTML.contains("Thanks for trying Kanso OS"));
+    }
+
+    #[test]
+    fn parses_installer_progress_lines_across_package_managers() {
+        assert_eq!(
+            parse_installer_progress_line("virt-viewer-11.0-3  64%"),
+            Some(("virt-viewer-11.0-3 64%".into(), Some(64)))
+        );
+        assert_eq!(
+            parse_installer_progress_line("(2/4) installing spice-gtk"),
+            Some(("(2/4) installing spice-gtk".into(), Some(50)))
+        );
+        assert_eq!(
+            parse_installer_progress_line("\x1b[32m  ██████░░ 82%\x1b[0m"),
+            Some(("82%".into(), Some(82)))
+        );
+        assert_eq!(parse_installer_progress_line("-"), None);
+        assert_eq!(parse_installer_progress_line("   "), None);
+    }
+
+    #[test]
+    fn formats_stale_arch_mirror_404_error_clearly() {
+        let plan = InstallPlan {
+            label: "Arch Linux (pacman)".into(),
+            display_command: "sudo pacman -S --needed --noconfirm virt-viewer".into(),
+            program: "sudo".into(),
+            args: vec![],
+        };
+        let huge = "error: failed retrieving file 'spice-gtk-0.43-2-x86_64.pkg.tar.zst' : The requested URL returned error: 404 ".repeat(20);
+        let msg = format_installer_error(&huge, &plan);
+        assert!(msg.contains("sudo pacman -Syu"));
+        assert!(msg.len() < 300);
     }
 }
