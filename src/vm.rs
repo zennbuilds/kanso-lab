@@ -1433,9 +1433,9 @@ fn claim(
         } else {
             let golden_disk = paths.vm_golden_disk();
             let golden_vars = paths.vm_golden_ovmf_vars();
-            if !golden_disk.is_file() || !golden_vars.is_file() {
+            if !golden_ready(paths) {
                 bail!(
-                    "golden VM image not initialized. Run `kanso-lab vm init` first (or pass --iso to boot a live ISO directly)."
+                    "golden VM base image is not initialized yet. Run `kanso-lab vm init` once to build it automatically (or pass `--iso <path>` to boot a live ISO directly)."
                 );
             }
             run_checked(
