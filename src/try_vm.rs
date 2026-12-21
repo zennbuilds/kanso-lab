@@ -1630,8 +1630,13 @@ pub fn detect_missing_tools_install_plan(
             if missing_virt_viewer {
                 pkgs.push("virt-viewer");
             }
-            let display_command = format!("sudo pacman -S --needed {}", pkgs.join(" "));
-            let mut args = vec!["pacman".into(), "-S".into(), "--needed".into()];
+            let display_command = format!("sudo pacman -S --needed --noconfirm {}", pkgs.join(" "));
+            let mut args = vec![
+                "pacman".into(),
+                "-S".into(),
+                "--needed".into(),
+                "--noconfirm".into(),
+            ];
             args.extend(pkgs.into_iter().map(String::from));
             return Some(InstallPlan {
                 label: "Arch Linux (pacman)".to_string(),
