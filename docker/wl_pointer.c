@@ -6,12 +6,14 @@
  *   kanso-wl-pointer move <x> <y> <width> <height>
  *   kanso-wl-pointer click <x> <y> <width> <height> [left|right|middle]
  *   kanso-wl-pointer double-click <x> <y> <width> <height> [left|right|middle]
- *   kanso-wl-pointer scroll <x> <y> <width> <height> <delta>
+ *   kanso-wl-pointer scroll <x> <y> <width> <height> <dy> [dx]
+ *   kanso-wl-pointer drag <x1> <y1> <x2> <y2> <width> <height> [left|right|middle] [steps]
  */
 
 #define _POSIX_C_SOURCE 200809L
 
 #include <linux/input-event-codes.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,6 +82,21 @@ static uint32_t parse_button(const char *name) {
     exit(2);
 }
 
+static void send_motion(
+    struct wl_display *display,
+    struct zwlr_virtual_pointer_v1 *ptr,
+    long x,
+    long y,
+    long w,
+    long h
+) {
+    zwlr_virtual_pointer_v1_motion_absolute(
+        ptr, now_ms(), (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h
+    );
+    zwlr_virtual_pointer_v1_frame(ptr);
+    wl_display_roundtrip(display);
+}
+
 static void do_click(struct wl_display *display, struct zwlr_virtual_pointer_v1 *ptr, uint32_t btn) {
     zwlr_virtual_pointer_v1_button(ptr, now_ms(), btn, WL_POINTER_BUTTON_STATE_PRESSED);
     zwlr_virtual_pointer_v1_frame(ptr);
@@ -91,8 +108,72 @@ static void do_click(struct wl_display *display, struct zwlr_virtual_pointer_v1 
     wl_display_roundtrip(display);
 }
 
+static void do_drag(
+    struct wl_display *display,
+    struct zwlr_virtual_pointer_v1 *ptr,
+    long x1,
+    long y1,
+    long x2,
+    long y2,
+    long w,
+    long h,
+    uint32_t btn,
+    long steps
+) {
+    if (steps < 2) {
+        steps = 2;
+    }
+    if (steps > 120) {
+        steps = 120;
+    }
+
+    send_motion(display, ptr, x1, y1, w, h);
+    sleep_ms(25);
+
+    zwlr_virtual_pointer_v1_button(ptr, now_ms(), btn, WL_POINTER_BUTTON_STATE_PRESSED);
+    zwlr_virtual_pointer_v1_frame(ptr);
+    wl_display_roundtrip(display);
+    sleep_ms(30);
+
+    for (long i = 1; i <= steps; i++) {
+        double t = (double)i / (double)steps;
+        long cx = (long)llround((double)x1 + ((double)(x2 - x1)) * t);
+        long cy = (long)llround((double)y1 + ((double)(y2 - y1)) * t);
+        if (cx < 0) cx = 0;
+        if (cy < 0) cy = 0;
+        if (cx >= w) cx = w - 1;
+        if (cy >= h) cy = h - 1;
+        send_motion(display, ptr, cx, cy, w, h);
+        sleep_ms(12);
+    }
+
+    zwlr_virtual_pointer_v1_button(ptr, now_ms(), btn, WL_POINTER_BUTTON_STATE_RELEASED);
+    zwlr_virtual_pointer_v1_frame(ptr);
+    wl_display_roundtrip(display);
+}
+
 int main(int argc, char **argv) {
-    if (argc < 6) {
+    if (argc < 2) {
+        fprintf(
+            stderr,
+            "usage: %s <move|click|double-click|scroll|drag> ...\n",
+            argv[0]
+        );
+        return 2;
+    }
+
+    const char *action = argv[1];
+    int is_drag = strcmp(action, "drag") == 0;
+    if (is_drag) {
+        if (argc < 8) {
+            fprintf(
+                stderr,
+                "usage: %s drag <x1> <y1> <x2> <y2> <width> <height> [button] [steps]\n",
+                argv[0]
+            );
+            return 2;
+        }
+    } else if (argc < 6) {
         fprintf(
             stderr,
             "usage: %s <move|click|double-click|scroll> <x> <y> <width> <height> [arg]\n",
@@ -101,14 +182,31 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    const char *action = argv[1];
-    long x = strtol(argv[2], NULL, 10);
-    long y = strtol(argv[3], NULL, 10);
-    long w = strtol(argv[4], NULL, 10);
-    long h = strtol(argv[5], NULL, 10);
-    if (w <= 0 || h <= 0 || x < 0 || y < 0) {
-        fprintf(stderr, "invalid coordinates: (%ld, %ld) in %ldx%ld\n", x, y, w, h);
-        return 2;
+    long x = 0, y = 0, x2 = 0, y2 = 0, w = 0, h = 0;
+    if (is_drag) {
+        x = strtol(argv[2], NULL, 10);
+        y = strtol(argv[3], NULL, 10);
+        x2 = strtol(argv[4], NULL, 10);
+        y2 = strtol(argv[5], NULL, 10);
+        w = strtol(argv[6], NULL, 10);
+        h = strtol(argv[7], NULL, 10);
+        if (w <= 0 || h <= 0 || x < 0 || y < 0 || x2 < 0 || y2 < 0) {
+            fprintf(
+                stderr,
+                "invalid drag coordinates: (%ld,%ld)->(%ld,%ld) in %ldx%ld\n",
+                x, y, x2, y2, w, h
+            );
+            return 2;
+        }
+    } else {
+        x = strtol(argv[2], NULL, 10);
+        y = strtol(argv[3], NULL, 10);
+        w = strtol(argv[4], NULL, 10);
+        h = strtol(argv[5], NULL, 10);
+        if (w <= 0 || h <= 0 || x < 0 || y < 0) {
+            fprintf(stderr, "invalid coordinates: (%ld, %ld) in %ldx%ld\n", x, y, w, h);
+            return 2;
+        }
     }
 
     struct wl_display *display = wl_display_connect(NULL);
@@ -133,47 +231,55 @@ int main(int argc, char **argv) {
         zwlr_virtual_pointer_manager_v1_create_virtual_pointer(st.manager, NULL);
     wl_display_roundtrip(display);
 
-    zwlr_virtual_pointer_v1_motion_absolute(
-        ptr, now_ms(), (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h
-    );
-    zwlr_virtual_pointer_v1_frame(ptr);
-    wl_display_roundtrip(display);
-    sleep_ms(25);
-
-    if (strcmp(action, "move") == 0) {
-        /* Already positioned */
-    } else if (strcmp(action, "click") == 0) {
-        uint32_t btn = parse_button(argc >= 7 ? argv[6] : "left");
-        do_click(display, ptr, btn);
-    } else if (strcmp(action, "double-click") == 0) {
-        uint32_t btn = parse_button(argc >= 7 ? argv[6] : "left");
-        do_click(display, ptr, btn);
-        sleep_ms(60);
-        do_click(display, ptr, btn);
-    } else if (strcmp(action, "scroll") == 0) {
-        if (argc < 7) {
-            fprintf(stderr, "scroll requires <delta>\n");
-            return 2;
-        }
-        double delta = strtod(argv[6], NULL);
-        zwlr_virtual_pointer_v1_axis_source(ptr, WL_POINTER_AXIS_SOURCE_WHEEL);
-        zwlr_virtual_pointer_v1_axis(
-            ptr, now_ms(), WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(delta)
-        );
-        zwlr_virtual_pointer_v1_frame(ptr);
-        wl_display_roundtrip(display);
+    int rc = 0;
+    if (is_drag) {
+        uint32_t btn = parse_button(argc >= 9 ? argv[8] : "left");
+        long steps = argc >= 10 ? strtol(argv[9], NULL, 10) : 12;
+        do_drag(display, ptr, x, y, x2, y2, w, h, btn, steps);
     } else {
-        fprintf(stderr, "unknown action: %s\n", action);
-        zwlr_virtual_pointer_v1_destroy(ptr);
-        zwlr_virtual_pointer_manager_v1_destroy(st.manager);
-        wl_registry_destroy(registry);
-        wl_display_disconnect(display);
-        return 2;
+        send_motion(display, ptr, x, y, w, h);
+        sleep_ms(20);
+
+        if (strcmp(action, "move") == 0) {
+            /* Already positioned */
+        } else if (strcmp(action, "click") == 0) {
+            uint32_t btn = parse_button(argc >= 7 ? argv[6] : "left");
+            do_click(display, ptr, btn);
+        } else if (strcmp(action, "double-click") == 0) {
+            uint32_t btn = parse_button(argc >= 7 ? argv[6] : "left");
+            do_click(display, ptr, btn);
+            sleep_ms(60);
+            do_click(display, ptr, btn);
+        } else if (strcmp(action, "scroll") == 0) {
+            if (argc < 7) {
+                fprintf(stderr, "scroll requires <dy>\n");
+                rc = 2;
+            } else {
+                double dy = strtod(argv[6], NULL);
+                double dx = argc >= 8 ? strtod(argv[7], NULL) : 0.0;
+                zwlr_virtual_pointer_v1_axis_source(ptr, WL_POINTER_AXIS_SOURCE_WHEEL);
+                if (dy != 0.0) {
+                    zwlr_virtual_pointer_v1_axis(
+                        ptr, now_ms(), WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(dy)
+                    );
+                }
+                if (dx != 0.0) {
+                    zwlr_virtual_pointer_v1_axis(
+                        ptr, now_ms(), WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_double(dx)
+                    );
+                }
+                zwlr_virtual_pointer_v1_frame(ptr);
+                wl_display_roundtrip(display);
+            }
+        } else {
+            fprintf(stderr, "unknown action: %s\n", action);
+            rc = 2;
+        }
     }
 
     zwlr_virtual_pointer_v1_destroy(ptr);
     zwlr_virtual_pointer_manager_v1_destroy(st.manager);
     wl_registry_destroy(registry);
     wl_display_disconnect(display);
-    return 0;
+    return rc;
 }

@@ -1,10 +1,16 @@
+pub mod apps;
+pub mod budget;
 pub mod cidata;
 pub mod cli;
 pub mod doctor;
 pub mod grid;
 pub mod paths;
+pub mod qga;
+pub mod qmp;
 pub mod sandbox;
 pub mod setup;
+pub mod status;
+pub mod sync;
 pub mod try_gui;
 pub mod try_vm;
 pub mod uninstall;

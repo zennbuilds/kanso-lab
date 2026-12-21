@@ -184,6 +184,75 @@ pub fn host_ram_mb() -> Option<u64> {
     }
 }
 
+/// Detect currently available host RAM in MiB without heavy platform crates.
+pub fn host_available_ram_mb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb / 1024);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("vm_stat").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let page_size: u64 = text
+            .lines()
+            .next()
+            .and_then(|l| l.split("page size of ").nth(1))
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(4096);
+        let mut pages = 0u64;
+        for line in text.lines() {
+            if line.starts_with("Pages free:")
+                || line.starts_with("Pages inactive:")
+                || line.starts_with("Pages speculative:")
+            {
+                if let Some(val) = line
+                    .split(':')
+                    .nth(1)
+                    .and_then(|s| s.trim().trim_end_matches('.').parse::<u64>().ok())
+                {
+                    pages = pages.saturating_add(val);
+                }
+            }
+        }
+        Some((pages.saturating_mul(page_size)) / (1024 * 1024))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let kb: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+        Some(kb / 1024)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 /// Recommended maximum concurrent KVM VMs given host total RAM and per-VM RAM.
 /// Reserves at least 4 GiB for the host OS.
 pub fn recommended_max_vms(total_ram_mb: u64, per_vm_mb: u32) -> usize {
@@ -215,6 +284,8 @@ pub fn pid_alive(pid: u32) -> bool {
     {
         Command::new("kill")
             .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false)

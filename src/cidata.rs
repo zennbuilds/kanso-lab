@@ -305,21 +305,30 @@ fn build_dir_record(lba: u32, size: u32, flags: u8, id: &[u8], system_use: &[u8]
     rec
 }
 
-/// Build a compliant ISO9660 + Rock Ridge volume labeled `CIDATA` containing a single file
-/// with zero external dependencies (works identically on Linux, Windows, and macOS).
-pub fn build_cidata_iso_bytes(
-    volume_label: &str,
-    file_name: &str,
-    iso9660_name: &[u8],
-    payload: &[u8],
-) -> Vec<u8> {
+/// Single file entry to pack into the root directory of a generated `CIDATA` ISO.
+pub struct CidataFile<'a> {
+    pub rock_ridge_name: &'a str,
+    pub iso9660_name: &'a [u8],
+    pub payload: &'a [u8],
+}
+
+/// Build a compliant ISO9660 + Rock Ridge volume labeled `volume_label` containing one or more
+/// files with zero external dependencies (works identically on Linux, Windows, and macOS).
+pub fn build_cidata_iso_files(volume_label: &str, files: &[CidataFile<'_>]) -> Vec<u8> {
     let path_table_le_lba: u32 = 18;
     let path_table_be_lba: u32 = 19;
     let root_dir_lba: u32 = 20;
-    let file_lba: u32 = 21;
+    let first_file_lba: u32 = 21;
 
-    let file_sectors = payload.len().div_ceil(SECTOR_SIZE).max(1) as u32;
-    let total_sectors = file_lba + file_sectors;
+    let mut file_lbas = Vec::with_capacity(files.len());
+    let mut next_lba = first_file_lba;
+    for f in files {
+        file_lbas.push(next_lba);
+        let sectors = f.payload.len().div_ceil(SECTOR_SIZE).max(1) as u32;
+        next_lba += sectors;
+    }
+
+    let total_sectors = next_lba.max(first_file_lba + 1);
     let mut iso = vec![0u8; (total_sectors as usize) * SECTOR_SIZE];
 
     // Sector 16: Primary Volume Descriptor (ECMA-119)
@@ -342,8 +351,8 @@ pub fn build_cidata_iso_bytes(
     pvd[156..190].copy_from_slice(&root_record_pvd);
 
     write_str_a(&mut pvd[190..318], "");
-    write_str_a(&mut pvd[318..446], "KANSO-TRY");
-    write_str_a(&mut pvd[446..574], "KANSO-TRY");
+    write_str_a(&mut pvd[318..446], "KANSO-LAB");
+    write_str_a(&mut pvd[446..574], "KANSO-LAB");
     write_str_a(&mut pvd[574..702], "");
     pvd[813..830].copy_from_slice(b"2026010100000000\0");
     pvd[830..847].copy_from_slice(b"2026010100000000\0");
@@ -383,24 +392,46 @@ pub fn build_cidata_iso_bytes(
     let dotdot_su = rr_px(0o040555, 2, 0, 0);
     let dotdot_rec = build_dir_record(root_dir_lba, SECTOR_SIZE as u32, 0x02, &[1], &dotdot_su);
 
-    let mut file_su = Vec::new();
-    file_su.extend_from_slice(&rr_px(0o100444, 1, 0, 0));
-    file_su.extend_from_slice(&rr_nm(file_name));
-    let file_rec = build_dir_record(file_lba, payload.len() as u32, 0x00, iso9660_name, &file_su);
-
     let root_off = (root_dir_lba as usize) * SECTOR_SIZE;
     let mut cur = root_off;
     iso[cur..cur + dot_rec.len()].copy_from_slice(&dot_rec);
     cur += dot_rec.len();
     iso[cur..cur + dotdot_rec.len()].copy_from_slice(&dotdot_rec);
     cur += dotdot_rec.len();
-    iso[cur..cur + file_rec.len()].copy_from_slice(&file_rec);
 
-    // Sector 21..: file payload
-    let data_off = (file_lba as usize) * SECTOR_SIZE;
-    iso[data_off..data_off + payload.len()].copy_from_slice(payload);
+    for (f, &lba) in files.iter().zip(file_lbas.iter()) {
+        let mut file_su = Vec::new();
+        file_su.extend_from_slice(&rr_px(0o100444, 1, 0, 0));
+        file_su.extend_from_slice(&rr_nm(f.rock_ridge_name));
+        let file_rec =
+            build_dir_record(lba, f.payload.len() as u32, 0x00, f.iso9660_name, &file_su);
+        debug_assert!(cur + file_rec.len() <= root_off + SECTOR_SIZE);
+        iso[cur..cur + file_rec.len()].copy_from_slice(&file_rec);
+        cur += file_rec.len();
+
+        let data_off = (lba as usize) * SECTOR_SIZE;
+        iso[data_off..data_off + f.payload.len()].copy_from_slice(f.payload);
+    }
 
     iso
+}
+
+/// Build a compliant ISO9660 + Rock Ridge volume labeled `CIDATA` containing a single file
+/// with zero external dependencies (works identically on Linux, Windows, and macOS).
+pub fn build_cidata_iso_bytes(
+    volume_label: &str,
+    file_name: &str,
+    iso9660_name: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    build_cidata_iso_files(
+        volume_label,
+        &[CidataFile {
+            rock_ridge_name: file_name,
+            iso9660_name,
+            payload,
+        }],
+    )
 }
 
 /// Write a tiny `CIDATA` ISO containing the `kanso-try-live` marker and keyboard layout
@@ -419,6 +450,96 @@ pub fn write_try_live_cidata_iso(dest: &Path, keyboard: &str) -> Result<()> {
     }
     fs::write(dest, &bytes)
         .with_context(|| format!("failed to write try-live cidata image {}", dest.display()))?;
+    Ok(())
+}
+
+/// Unattended Kanso OS NoCloud autoinstall parameters for zero-touch `kanso-lab vm init`.
+#[derive(Debug, Clone)]
+pub struct AutoinstallConfig {
+    pub username: String,
+    pub password: String,
+    pub hostname: String,
+    pub keyboard: String,
+    pub timezone: String,
+    pub ssh_authorized_keys: Vec<String>,
+}
+
+impl Default for AutoinstallConfig {
+    fn default() -> Self {
+        Self {
+            username: "kanso".to_string(),
+            password: "kanso".to_string(),
+            hostname: "kanso-lab".to_string(),
+            keyboard: "us".to_string(),
+            timezone: "UTC".to_string(),
+            ssh_authorized_keys: Vec::new(),
+        }
+    }
+}
+
+/// Build the `kanso-install.json` payload matching Kanso OS's official NoCloud cidata schema.
+pub fn build_autoinstall_json(cfg: &AutoinstallConfig) -> serde_json::Value {
+    serde_json::json!({
+        "kanso": {
+            "keyboard": normalize_keyboard(&cfg.keyboard),
+            "timezone": cfg.timezone,
+            "locale": "en_US.UTF-8",
+            "hostname": cfg.hostname,
+            "user": {
+                "full_name": "Kanso Lab",
+                "username": cfg.username,
+                "password": cfg.password,
+                "ssh_authorized_keys": cfg.ssh_authorized_keys,
+            },
+            "firmware": "uefi",
+            "disk": {
+                "target": "/dev/vda",
+                "mode": "full_disk",
+            },
+            "security": {
+                "luks_enabled": false,
+            },
+            "qemu_guest_agent": true,
+            "ssh_authorized_keys": cfg.ssh_authorized_keys,
+            "post_install_action": "poweroff",
+        }
+    })
+}
+
+/// Write a pure-Rust `CIDATA` ISO containing `kanso-install.json` and `meta-data` for
+/// zero-touch unattended installation of the official Kanso OS ISO with `qemu-guest-agent`.
+pub fn write_autoinstall_cidata_iso(dest: &Path, cfg: &AutoinstallConfig) -> Result<()> {
+    let mut install_json = serde_json::to_vec_pretty(&build_autoinstall_json(cfg))
+        .context("failed to serialize autoinstall cidata JSON")?;
+    install_json.push(b'\n');
+    let meta = format!(
+        "instance-id: kanso-lab-golden\nlocal-hostname: {}\n",
+        cfg.hostname
+    );
+    let bytes = build_cidata_iso_files(
+        "CIDATA",
+        &[
+            CidataFile {
+                rock_ridge_name: "kanso-install.json",
+                iso9660_name: b"KANSO_IN.JSO;1",
+                payload: &install_json,
+            },
+            CidataFile {
+                rock_ridge_name: "meta-data",
+                iso9660_name: b"META_DAT.;1",
+                payload: meta.as_bytes(),
+            },
+        ],
+    );
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dest, &bytes).with_context(|| {
+        format!(
+            "failed to write autoinstall cidata image {}",
+            dest.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -495,5 +616,58 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["mode"], "try_live");
         assert_eq!(parsed["keyboard"], "de");
+    }
+
+    #[test]
+    fn builds_valid_multifile_autoinstall_cidata_iso() {
+        let tmp = tempfile::tempdir().unwrap();
+        let iso_path = tmp.path().join("autoinstall.iso");
+        let cfg = AutoinstallConfig {
+            ssh_authorized_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest kanso-lab".into()],
+            ..Default::default()
+        };
+        write_autoinstall_cidata_iso(&iso_path, &cfg).unwrap();
+
+        let bytes = fs::read(&iso_path).unwrap();
+        assert!(bytes.len() >= 23 * SECTOR_SIZE);
+        assert_eq!(&bytes[16 * SECTOR_SIZE + 1..16 * SECTOR_SIZE + 6], b"CD001");
+
+        if which::which("xorriso").is_err() {
+            return;
+        }
+
+        let ls = Command::new("xorriso")
+            .args(["-indev", &iso_path.display().to_string(), "-ls", "/"])
+            .output()
+            .unwrap();
+        let ls_stdout = String::from_utf8_lossy(&ls.stdout);
+        assert!(ls.status.success());
+        assert!(ls_stdout.contains("kanso-install.json"), "{ls_stdout:?}");
+        assert!(ls_stdout.contains("meta-data"), "{ls_stdout:?}");
+
+        let extracted = tmp.path().join("kanso-install.json");
+        let ex = Command::new("xorriso")
+            .args([
+                "-osirrox",
+                "on",
+                "-indev",
+                &iso_path.display().to_string(),
+                "-extract",
+                "/kanso-install.json",
+                &extracted.display().to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(ex.status.success());
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&extracted).unwrap()).unwrap();
+        assert_eq!(parsed["kanso"]["qemu_guest_agent"], true);
+        assert_eq!(parsed["kanso"]["post_install_action"], "poweroff");
+        assert_eq!(parsed["kanso"]["firmware"], "uefi");
+        assert_eq!(parsed["kanso"]["user"]["username"], "kanso");
+        assert_eq!(
+            parsed["kanso"]["ssh_authorized_keys"][0],
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest kanso-lab"
+        );
     }
 }

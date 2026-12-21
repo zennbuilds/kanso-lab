@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub const SANDBOX_IMAGE: &str = "ghcr.io/zennbuilds/kanso-lab/sandbox:latest";
+pub const SANDBOX_IMAGE_SCHEMA: &str = "2";
 pub const SANDBOX_PREFIX: &str = "kanso-lab-sandbox-";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,10 +38,32 @@ pub struct VmLease {
     pub ram_mb: u32,
     pub cpus: u32,
     pub qmp_port: u16,
+    #[serde(default)]
+    pub qga_port: u16,
+    #[serde(default)]
+    pub resolution: Option<String>,
     pub overlay_disk: PathBuf,
     pub ovmf_vars: PathBuf,
     pub iso_path: Option<PathBuf>,
+    #[serde(default)]
+    pub live_mode: bool,
+    #[serde(default)]
+    pub repo_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ttl_mins: Option<u64>,
     pub created_unix: u64,
+    #[serde(default)]
+    pub last_used_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoldenMeta {
+    pub iso_name: String,
+    pub disk_gb: u32,
+    pub created_unix: u64,
+    pub qga_ready: bool,
+    pub autologin_ready: bool,
+    pub unattended: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +126,18 @@ impl LabPaths {
 
     pub fn vm_golden_ovmf_vars(&self) -> PathBuf {
         self.vm_golden_dir().join("OVMF_VARS.fd")
+    }
+
+    pub fn vm_golden_meta(&self) -> PathBuf {
+        self.vm_golden_dir().join("meta.json")
+    }
+
+    pub fn vm_golden_install_log(&self) -> PathBuf {
+        self.vm_golden_dir().join("install.log")
+    }
+
+    pub fn vm_iso_dir(&self) -> PathBuf {
+        self.vm_dir().join("iso")
     }
 
     pub fn vm_leases_dir(&self) -> PathBuf {
@@ -280,10 +315,16 @@ mod tests {
             ram_mb: 4096,
             cpus: 2,
             qmp_port: 4444,
+            qga_port: 4445,
+            resolution: Some("1280x800".into()),
             overlay_disk: PathBuf::from("overlay.qcow2"),
             ovmf_vars: PathBuf::from("OVMF_VARS.fd"),
             iso_path: None,
+            live_mode: false,
+            repo_path: None,
+            ttl_mins: Some(120),
             created_unix: 1_700_000_000,
+            last_used_unix: 1_700_000_000,
         };
         let json = serde_json::to_string(&lease).unwrap();
         assert!(json.contains("\"qmp_port\":4444"));

@@ -893,10 +893,15 @@ pub fn discover_isos_in_dirs(dirs_with_labels: &[(PathBuf, &'static str)]) -> Ve
 }
 
 pub fn discover_isos(paths: &TryPaths) -> Vec<DiscoveredIso> {
-    discover_isos_in_dirs(&[
-        (paths.iso_dir(), "kanso-try cache"),
-        (paths.downloads_dir.clone(), "Downloads"),
-    ])
+    let mut dirs = vec![(paths.iso_dir(), "kanso-try cache")];
+    if let Some(cache_base) = paths.cache_dir.parent() {
+        dirs.push((
+            cache_base.join("kanso-lab").join("vm").join("iso"),
+            "kanso-lab cache",
+        ));
+    }
+    dirs.push((paths.downloads_dir.clone(), "Downloads"));
+    discover_isos_in_dirs(&dirs)
 }
 
 /// Total reclaimable size (cached ISO + binary + config/cache files) shown on the Uninstall button.
@@ -3162,5 +3167,29 @@ const LATEST = {
         assert!(!paths.cache_dir.exists());
         assert!(!paths.config_dir.exists());
         assert!(!paths.installed_bin().exists());
+    }
+
+    #[test]
+    fn discover_isos_reuses_kanso_lab_cache_without_claiming_ownership() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_base = tmp.path().join("cache");
+        let try_paths = TryPaths {
+            config_dir: tmp.path().join("config").join("kanso-try"),
+            cache_dir: cache_base.join("kanso-try"),
+            bin_dir: tmp.path().join("bin"),
+            downloads_dir: tmp.path().join("downloads"),
+        };
+        let lab_iso_dir = cache_base.join("kanso-lab").join("vm").join("iso");
+        fs::create_dir_all(&lab_iso_dir).unwrap();
+        let lab_iso = lab_iso_dir.join("kanso-os-0.1.1-x86_64.iso");
+        fs::write(&lab_iso, vec![0u8; 8192]).unwrap();
+
+        let found = discover_isos(&try_paths);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, lab_iso);
+        assert_eq!(found[0].source_label, "kanso-lab cache");
+
+        // kanso-try uninstall / reclaimable_bytes must NOT claim or delete kanso-lab's ISO.
+        assert_eq!(reclaimable_bytes(&try_paths), 0);
     }
 }

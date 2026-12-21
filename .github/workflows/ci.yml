@@ -69,15 +69,24 @@ jobs:
       - name: Build 2-stage sandbox Docker image
         run: ./target/release/kanso-lab sandbox build --context docker
 
-      - name: Smoke test headless Wayland + grim + input
+      - name: Smoke test headless Wayland + AT-SPI2 + grim + input + batch + status
         run: |
+          ./target/release/kanso-lab --json doctor
           ./target/release/kanso-lab --json sandbox start ci-smoke
+          ./target/release/kanso-lab --json status
           ./target/release/kanso-lab --json sandbox state ci-smoke
+          ./target/release/kanso-lab --json sandbox ui-tree ci-smoke
           ./target/release/kanso-lab --json sandbox screenshot ci-smoke --out /tmp/smoke.png --grid
           test -s /tmp/smoke.png
+          ./target/release/kanso-lab --json sandbox screenshot ci-smoke --out /tmp/smoke2.png --diff /tmp/smoke.png
           ./target/release/kanso-lab --json sandbox click ci-smoke 200 200
+          ./target/release/kanso-lab --json sandbox move ci-smoke 240 240
+          ./target/release/kanso-lab --json sandbox drag ci-smoke 240 240 360 300 --steps 4
           ./target/release/kanso-lab --json sandbox key ci-smoke Escape
+          ./target/release/kanso-lab --json sandbox batch ci-smoke --steps '[{"action":"state"},{"action":"wait","ms":50}]'
+          ./target/release/kanso-lab --json sandbox reset ci-smoke
           ./target/release/kanso-lab --json sandbox stop ci-smoke
+          ./target/release/kanso-lab --json prune --stale-only
 
       - name: Push prebuilt sandbox image to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

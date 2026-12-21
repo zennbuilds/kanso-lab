@@ -3,11 +3,14 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::paths::{LabPaths, SANDBOX_IMAGE};
+use crate::budget::DEFAULT_VM_RAM_MB;
+use crate::paths::{LabPaths, SANDBOX_IMAGE, SANDBOX_IMAGE_SCHEMA};
+use crate::sandbox;
 use crate::util::{
-    command_exists, host_ram_mb, print_json, recommended_max_sandboxes, recommended_max_vms,
-    run_capture,
+    command_exists, host_available_ram_mb, host_ram_mb, print_json, recommended_max_sandboxes,
+    recommended_max_vms, run_capture,
 };
+use crate::vm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,11 +37,16 @@ pub struct DoctorReport {
     pub os: String,
     pub arch: String,
     pub host_ram_mb: Option<u64>,
+    pub host_available_ram_mb: Option<u64>,
+    pub host_cpus: usize,
     pub recommended_max_sandboxes: Option<usize>,
     pub recommended_max_vms: Option<usize>,
+    pub recommended_max_vms_2gb: Option<usize>,
     pub docker_cli: bool,
     pub docker_running: bool,
     pub sandbox_image_built: bool,
+    pub sandbox_image_schema: Option<String>,
+    pub sandbox_image_current: bool,
     pub kvm_available: bool,
     pub hypervisor_available: bool,
     pub hypervisor_backend: HypervisorBackend,
@@ -46,6 +54,7 @@ pub struct DoctorReport {
     pub qemu_img_installed: bool,
     pub ovmf_code: Option<String>,
     pub golden_vm_ready: bool,
+    pub golden_vm_qga_ready: Option<bool>,
     pub skill_installed: bool,
     pub skill_path: String,
     pub configured_sandbox: Option<bool>,
@@ -260,7 +269,11 @@ fn hypervisor_backend_for(os: &str, arch: &str, available: bool) -> HypervisorBa
 
 pub fn detect_hypervisor() -> (HypervisorBackend, bool) {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let raw_available = Path::new("/dev/kvm").exists();
+    let raw_available = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok();
 
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     let raw_available = whpx_available();
@@ -284,6 +297,10 @@ pub fn detect_hypervisor() -> (HypervisorBackend, bool) {
 
 pub fn collect_report(paths: &LabPaths) -> DoctorReport {
     let ram = host_ram_mb();
+    let avail_ram = host_available_ram_mb();
+    let host_cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(2);
     let docker_cli = command_exists("docker");
     let docker_running = docker_cli
         && run_capture("docker", &["info", "--format", "{{.ServerVersion}}"])
@@ -293,12 +310,24 @@ pub fn collect_report(paths: &LabPaths) -> DoctorReport {
         && run_capture("docker", &["image", "inspect", SANDBOX_IMAGE])
             .map(|o| o.status.success())
             .unwrap_or(false);
-    let kvm_available = cfg!(target_os = "linux") && Path::new("/dev/kvm").exists();
+    let sandbox_image_schema = if sandbox_image_built {
+        sandbox::image_schema_version()
+    } else {
+        None
+    };
+    let sandbox_image_current = sandbox_image_schema.as_deref() == Some(SANDBOX_IMAGE_SCHEMA);
+    let kvm_available = cfg!(target_os = "linux")
+        && std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .is_ok();
     let (hypervisor_backend, hypervisor_available) = detect_hypervisor();
     let qemu_installed = find_qemu_tool("qemu-system-x86_64").is_some();
     let qemu_img_installed = find_qemu_tool("qemu-img").is_some();
     let ovmf_code = find_ovmf_pair().map(|(c, _)| c.display().to_string());
-    let golden_vm_ready = paths.vm_golden_disk().is_file() && paths.vm_golden_ovmf_vars().is_file();
+    let golden_vm_ready = vm::golden_ready(paths);
+    let golden_vm_qga_ready = vm::load_golden_meta(paths).map(|m| m.qga_ready);
     let cfg = paths.load_config().ok().flatten();
     let effective_skill_dir = cfg
         .as_ref()
@@ -310,11 +339,16 @@ pub fn collect_report(paths: &LabPaths) -> DoctorReport {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         host_ram_mb: ram,
+        host_available_ram_mb: avail_ram,
+        host_cpus,
         recommended_max_sandboxes: ram.map(recommended_max_sandboxes),
         recommended_max_vms: ram.map(|r| recommended_max_vms(r, 4096)),
+        recommended_max_vms_2gb: ram.map(|r| recommended_max_vms(r, DEFAULT_VM_RAM_MB)),
         docker_cli,
         docker_running,
         sandbox_image_built,
+        sandbox_image_schema,
+        sandbox_image_current,
         kvm_available,
         hypervisor_available,
         hypervisor_backend,
@@ -322,6 +356,7 @@ pub fn collect_report(paths: &LabPaths) -> DoctorReport {
         qemu_img_installed,
         ovmf_code,
         golden_vm_ready,
+        golden_vm_qga_ready,
         skill_installed,
         skill_path: effective_skill_dir.join("SKILL.md").display().to_string(),
         configured_sandbox: cfg.as_ref().map(|c| c.sandbox_enabled),
@@ -337,11 +372,16 @@ pub fn run(paths: &LabPaths, json: bool) -> Result<()> {
 
     println!("Kanso Lab environment ({} / {})", report.os, report.arch);
     if let Some(ram) = report.host_ram_mb {
+        let avail = report
+            .host_available_ram_mb
+            .map(|a| format!(", {:.1} GiB avail", a as f64 / 1024.0))
+            .unwrap_or_default();
         println!(
-            "  Host RAM:           {:.1} GiB (recommended parallel: {} sandboxes, {} VMs @ 4 GiB)",
+            "  Host resources:     {:.1} GiB RAM{avail}, {} CPUs (parallel capacity: {} sandboxes, {} VMs @ 2 GiB)",
             ram as f64 / 1024.0,
+            report.host_cpus,
             report.recommended_max_sandboxes.unwrap_or(2),
-            report.recommended_max_vms.unwrap_or(1)
+            report.recommended_max_vms_2gb.unwrap_or(1)
         );
     }
     println!(
@@ -350,13 +390,20 @@ pub fn run(paths: &LabPaths, json: bool) -> Result<()> {
         report.skill_path
     );
     println!();
-    println!("Sandbox (headless Wayland + GTK4 container):");
+    println!("Sandbox (headless Wayland + GTK4 + AT-SPI2 container):");
     println!("  Docker CLI:         {}", yes_no(report.docker_cli));
     println!("  Docker daemon:      {}", yes_no(report.docker_running));
-    println!(
-        "  Sandbox image:      {}",
-        yes_no(report.sandbox_image_built)
-    );
+    let img_status = if !report.sandbox_image_built {
+        "missing (run `kanso-lab sandbox build`)".to_string()
+    } else if report.sandbox_image_current {
+        format!("ok (schema v{SANDBOX_IMAGE_SCHEMA})")
+    } else {
+        format!(
+            "outdated (schema v{}, current v{SANDBOX_IMAGE_SCHEMA} — run `kanso-lab sandbox build`)",
+            report.sandbox_image_schema.as_deref().unwrap_or("1")
+        )
+    };
+    println!("  Sandbox image:      {img_status}");
     println!();
     let hv_status = match (
         report.hypervisor_available,
@@ -371,10 +418,16 @@ pub fn run(paths: &LabPaths, json: bool) -> Result<()> {
         (false, "windows", "x86_64") => {
             "missing (enable \"Windows Hypervisor Platform\" feature)".to_string()
         }
-        (false, "linux", "x86_64") => "missing (/dev/kvm)".to_string(),
+        (false, "linux", "x86_64") => {
+            if Path::new("/dev/kvm").exists() {
+                "permission denied (/dev/kvm exists — add user to `kvm` group)".to_string()
+            } else {
+                "missing (/dev/kvm)".to_string()
+            }
+        }
         (false, _, _) => format!("missing ({})", report.hypervisor_backend.as_str()),
     };
-    println!("VM (official-ISO hardware-accelerated virtual machine):");
+    println!("VM (zero-touch official-ISO hardware-accelerated virtual machine):");
     println!("  Hypervisor:         {hv_status}");
     println!("  qemu-system-x86_64: {}", yes_no(report.qemu_installed));
     println!(
@@ -385,7 +438,18 @@ pub fn run(paths: &LabPaths, json: bool) -> Result<()> {
         "  OVMF UEFI firmware: {}",
         report.ovmf_code.as_deref().unwrap_or("missing")
     );
-    println!("  Golden base image:  {}", yes_no(report.golden_vm_ready));
+    let golden_status = if !report.golden_vm_ready {
+        "missing (run `kanso-lab vm init` for zero-touch unattended setup)".to_string()
+    } else {
+        format!(
+            "ok (QGA={})",
+            report
+                .golden_vm_qga_ready
+                .map(|b| if b { "ready" } else { "unverified" })
+                .unwrap_or("legacy")
+        )
+    };
+    println!("  Golden base image:  {golden_status}");
 
     Ok(())
 }
