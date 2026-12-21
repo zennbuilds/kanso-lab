@@ -44,13 +44,13 @@ pub fn run_status(paths: &LabPaths, json_out: bool) -> Result<()> {
     let vms = vm::load_leases(paths).unwrap_or_default();
 
     let running_sandboxes = sandboxes.iter().filter(|s| s.running).count();
-    let running_vm_rams: Vec<u32> = vms
+    let running_vms: Vec<(u32, u32)> = vms
         .iter()
         .filter(|v| v.running)
-        .map(|v| v.lease.ram_mb)
+        .map(|v| (v.lease.ram_mb, v.lease.pid))
         .collect();
-    let budget = ResourceBudget::from_host(running_sandboxes, &running_vm_rams);
-    let golden_vm_ready = paths.vm_golden_disk().is_file() && paths.vm_golden_ovmf_vars().is_file();
+    let budget = ResourceBudget::from_host(running_sandboxes, &running_vms);
+    let golden_vm_ready = vm::golden_ready(paths);
     let golden_meta = vm::load_golden_meta(paths);
 
     let report = FleetStatus {

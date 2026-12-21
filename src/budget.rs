@@ -99,6 +99,38 @@ fn now_unix() -> u64 {
         .as_secs()
 }
 
+/// Read resident memory (MiB) of a running process on Linux via `/proc/<pid>/status`.
+#[cfg(target_os = "linux")]
+fn pid_rss_mb(pid: u32) -> Option<u64> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pid_rss_mb(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Estimate committed VM RAM that QEMU has not yet faulted into host RSS.
+/// Prevents parallel burst-claims from overcommitting live `MemAvailable` before pages fault in,
+/// without double-subtracting RAM that has already been deducted from `MemAvailable`.
+fn unfaulted_vm_ram_mb(active_vms: &[(u32, u32)]) -> u64 {
+    active_vms
+        .iter()
+        .map(|&(ram_mb, pid)| {
+            pid_rss_mb(pid)
+                .map(|rss| u64::from(ram_mb).saturating_sub(rss))
+                .unwrap_or(0)
+        })
+        .sum()
+}
+
 /// Compute how much host RAM (MiB) to keep reserved for the host OS & developer tools.
 pub fn host_reserve_mb(total_ram_mb: u64) -> u64 {
     let pct = (total_ram_mb as f64 * 0.15).round() as u64;
@@ -130,6 +162,24 @@ impl ResourceBudget {
         active_sandboxes: usize,
         active_vm_ram_mbs: &[u32],
     ) -> Self {
+        Self::compute_with_unfaulted(
+            host_total_ram_mb,
+            host_available_ram_mb,
+            host_cpus,
+            active_sandboxes,
+            active_vm_ram_mbs,
+            0,
+        )
+    }
+
+    pub fn compute_with_unfaulted(
+        host_total_ram_mb: Option<u64>,
+        host_available_ram_mb: Option<u64>,
+        host_cpus: usize,
+        active_sandboxes: usize,
+        active_vm_ram_mbs: &[u32],
+        unfaulted_vm_mb: u64,
+    ) -> Self {
         let committed_sandbox_mb = (active_sandboxes as u64) * SANDBOX_EST_RAM_MB;
         let committed_vm_mb: u64 = active_vm_ram_mbs.iter().map(|&m| u64::from(m)).sum();
         let total_committed_mb = committed_sandbox_mb.saturating_add(committed_vm_mb);
@@ -137,8 +187,14 @@ impl ResourceBudget {
         let reserve = host_total_ram_mb.map(host_reserve_mb);
         let remaining_budget_mb = host_total_ram_mb.map(|total| {
             let res = reserve.unwrap_or(2048);
-            let ceiling = total.saturating_sub(res);
-            ceiling.saturating_sub(total_committed_mb)
+            let total_rem = total.saturating_sub(res).saturating_sub(total_committed_mb);
+            match host_available_ram_mb {
+                Some(avail) => {
+                    let live_rem = avail.saturating_sub(res).saturating_sub(unfaulted_vm_mb);
+                    total_rem.min(live_rem)
+                }
+                None => total_rem,
+            }
         });
 
         let rem = remaining_budget_mb.unwrap_or(4096);
@@ -163,16 +219,20 @@ impl ResourceBudget {
         }
     }
 
-    pub fn from_host(active_sandboxes: usize, active_vm_ram_mbs: &[u32]) -> Self {
+    /// Build a live host budget from active sandboxes and active VMs (`(ram_mb, pid)` pairs).
+    pub fn from_host(active_sandboxes: usize, active_vms: &[(u32, u32)]) -> Self {
         let cpus = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(2);
-        Self::compute(
+        let vm_rams: Vec<u32> = active_vms.iter().map(|&(ram, _)| ram).collect();
+        let unfaulted = unfaulted_vm_ram_mb(active_vms);
+        Self::compute_with_unfaulted(
             host_ram_mb(),
             host_available_ram_mb(),
             cpus,
             active_sandboxes,
-            active_vm_ram_mbs,
+            &vm_rams,
+            unfaulted,
         )
     }
 
@@ -191,8 +251,12 @@ impl ResourceBudget {
         if requested_mb <= rem {
             return Ok(());
         }
+        let avail_note = self
+            .host_available_ram_mb
+            .map(|a| format!(", {:.1} GiB currently available", a as f64 / 1024.0))
+            .unwrap_or_default();
         bail!(
-            "RAM budget guard: cannot allocate {} MiB for {kind} (host {:.1} GiB total, {} MiB committed across {} VM(s) + {} sandbox(es), {} MiB remaining budget). Release/stop idle workloads, pass `--wait-slot <secs>`, or pass `--force`.",
+            "RAM budget guard: cannot allocate {} MiB for {kind} (host {:.1} GiB total{avail_note}, {} MiB committed across {} VM(s) + {} sandbox(es), {} MiB remaining budget). Release/stop idle workloads, pass `--wait-slot <secs>`, or pass `--force`.",
             requested_mb,
             total as f64 / 1024.0,
             self.total_committed_mb,
@@ -209,14 +273,30 @@ mod tests {
 
     #[test]
     fn computes_unified_budget_for_mixed_sandboxes_and_vms() {
-        // 16 GiB host: reserve = 2458 MiB, usable ~= 13926 MiB
+        // 16 GiB host with 10 GiB currently available: reserve = 2458 MiB, live_rem = 7542 MiB.
         let b = ResourceBudget::compute(Some(16384), Some(10000), 8, 4, &[2048, 2048]);
         assert_eq!(b.committed_sandbox_mb, 800);
         assert_eq!(b.committed_vm_mb, 4096);
         assert_eq!(b.total_committed_mb, 4896);
-        assert!(b.remaining_budget_mb.unwrap() > 8000);
-        assert!(b.available_vm_slots_2gb >= 4);
+        assert_eq!(b.remaining_budget_mb, Some(7542));
+        assert_eq!(b.available_vm_slots_2gb, 3);
         assert!(b.check_fit(2048, "VM").is_ok());
+
+        // Busy 16 GiB desktop (8.6 GiB available, 0 VMs running): caps at 3 x 2 GiB VMs instead of 6.
+        let busy_host = ResourceBudget::compute(Some(15650), Some(8800), 12, 0, &[]);
+        assert_eq!(busy_host.available_vm_slots_2gb, 3);
+
+        // Burst-claim protection: 3 newly spawned VMs with ~5.8 GiB unfaulted RAM block a 4th VM immediately.
+        let burst = ResourceBudget::compute_with_unfaulted(
+            Some(15650),
+            Some(8700),
+            12,
+            0,
+            &[2048, 2048, 2048],
+            5800,
+        );
+        assert_eq!(burst.available_vm_slots_2gb, 0);
+        assert!(burst.check_fit(2048, "VM").is_err());
 
         // Overcommitted 16 GiB host with 6 x 2 GiB VMs + 8 sandboxes -> rejects another 2 GiB VM.
         let full = ResourceBudget::compute(

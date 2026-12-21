@@ -1364,10 +1364,10 @@ fn claim(
         let budget_ok = if force {
             Ok(())
         } else {
-            let active_vm_rams: Vec<u32> = existing
+            let active_vms: Vec<(u32, u32)> = existing
                 .iter()
                 .filter(|s| s.running)
-                .map(|s| s.lease.ram_mb)
+                .map(|s| (s.lease.ram_mb, s.lease.pid))
                 .collect();
             let running_sandboxes = if command_exists("docker") {
                 sandbox::list_containers()
@@ -1378,7 +1378,7 @@ fn claim(
             } else {
                 0
             };
-            let budget = ResourceBudget::from_host(running_sandboxes, &active_vm_rams);
+            let budget = ResourceBudget::from_host(running_sandboxes, &active_vms);
             budget.check_fit(u64::from(ram_mb), "VM")
         };
 

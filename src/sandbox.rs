@@ -394,13 +394,13 @@ fn start(
             .into_iter()
             .filter(|s| s.running && s.name != clean)
             .count();
-        let active_vm_rams: Vec<u32> = vm::load_leases(paths)
+        let active_vms: Vec<(u32, u32)> = vm::load_leases_fast(paths)
             .unwrap_or_default()
             .into_iter()
             .filter(|s| s.running)
-            .map(|s| s.lease.ram_mb)
+            .map(|s| (s.lease.ram_mb, s.lease.pid))
             .collect();
-        let budget = ResourceBudget::from_host(running_sandboxes, &active_vm_rams);
+        let budget = ResourceBudget::from_host(running_sandboxes, &active_vms);
         budget.check_fit(SANDBOX_EST_RAM_MB, "sandbox")?;
     }
 
