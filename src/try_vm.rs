@@ -14,7 +14,7 @@ use crate::cidata::{
     detect_host_keyboard, keyboard_label, normalize_keyboard, write_try_live_cidata_iso,
     SUPPORTED_KEYBOARDS,
 };
-use crate::doctor::{detect_hypervisor, find_ovmf_pair, find_qemu_tool};
+use crate::doctor::{detect_hypervisor, find_ovmf_pair, find_qemu_tool, find_remote_viewer};
 use crate::paths::{default_bin_dir, validate_resolution};
 use crate::try_gui::{self, GuiArgs};
 use crate::uninstall::{detect_qemu_removal_plan, write_audit_log};
@@ -23,7 +23,7 @@ use crate::util::{
     pick_free_port, print_json, prompt_line, prompt_yes_no, run_checked, shell_quote,
 };
 
-pub const DEFAULT_RESOLUTION: &str = "1440x900";
+pub const DEFAULT_RESOLUTION: &str = "1600x900";
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/zennbuilds/kanso-os/releases?per_page=10";
 pub const PAGES_ORIGIN: &str = "https://kanso-os.pages.dev";
@@ -43,9 +43,8 @@ pub const KANSO_SHORTCUTS: &[(&str, &str)] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ViewerMode {
-    /// Linux: SPICE + `remote-viewer` (live resize, clipboard, hover top bar) with GTK fallback;
-    /// Windows: QEMU GTK (visual `Machine`/`View` top bar) with SDL fallback;
-    /// macOS: QEMU Cocoa (native menu bar) with SDL fallback.
+    /// Linux & Windows: SPICE + `remote-viewer` (live resize, clipboard, hover fullscreen top bar)
+    /// with QEMU GTK fallback; macOS: QEMU Cocoa (native hover menu bar) with SDL fallback.
     #[default]
     Auto,
     /// Launch QEMU headless with SPICE and connect `remote-viewer` (`virt-viewer`).
@@ -246,7 +245,7 @@ impl ToolSnapshot {
         Self {
             had_qemu: find_qemu_tool("qemu-system-x86_64").is_some(),
             had_ovmf: find_ovmf_pair().is_some(),
-            had_virt_viewer: command_exists("remote-viewer"),
+            had_virt_viewer: find_remote_viewer().is_some(),
         }
     }
 }
@@ -660,17 +659,10 @@ pub fn resolve_viewer_mode(
         ViewerMode::Sdl => Ok(ResolvedViewer::Sdl),
         ViewerMode::Cocoa => Ok(ResolvedViewer::Cocoa),
         ViewerMode::Auto => match os {
-            "linux" => {
+            "linux" | "windows" => {
                 if remote_viewer_available && spice_supported {
                     Ok(ResolvedViewer::Spice)
                 } else if gtk_supported {
-                    Ok(ResolvedViewer::Gtk)
-                } else {
-                    Ok(ResolvedViewer::Sdl)
-                }
-            }
-            "windows" => {
-                if gtk_supported {
                     Ok(ResolvedViewer::Gtk)
                 } else {
                     Ok(ResolvedViewer::Sdl)
@@ -692,7 +684,7 @@ pub fn resolve_host_viewer(requested: ViewerMode) -> Result<ResolvedViewer> {
     resolve_viewer_mode(
         std::env::consts::OS,
         requested,
-        command_exists("remote-viewer"),
+        find_remote_viewer().is_some(),
         qemu_has_spice(),
         qemu_supports_display("gtk"),
         qemu_supports_display("cocoa"),
@@ -1577,100 +1569,104 @@ fn download_from_direct_url(paths: &TryPaths, url: &str) -> Result<PathBuf> {
     download_iso_release(paths, &release)
 }
 
-/// Detect the 1-click install plan for QEMU (+ tiny `virt-viewer` on Linux so SPICE live resize,
-/// clipboard sharing, and the hover top bar work out of the box).
-pub fn detect_qemu_install_plan() -> Option<InstallPlan> {
+/// Detect a targeted 1-click install plan for the exact tools missing on this host:
+/// - Linux: QEMU + OVMF and/or `virt-viewer` (SPICE hover fullscreen bar + live resize + clipboard)
+/// - Windows: QEMU (`SoftwareFreedomConservancy.QEMU`) and/or `RedHat.VirtViewer` via `winget`
+/// - macOS: QEMU via Homebrew (uses native macOS Cocoa hover menu bar in fullscreen)
+pub fn detect_missing_tools_install_plan(
+    missing_qemu_or_ovmf: bool,
+    missing_virt_viewer: bool,
+) -> Option<InstallPlan> {
+    if !missing_qemu_or_ovmf && !missing_virt_viewer {
+        return None;
+    }
+
     #[cfg(target_os = "linux")]
     {
         if command_exists("pacman") {
+            let mut pkgs = Vec::new();
+            if missing_qemu_or_ovmf {
+                pkgs.extend(["qemu-desktop", "edk2-ovmf"]);
+            }
+            if missing_virt_viewer {
+                pkgs.push("virt-viewer");
+            }
+            let display_command = format!("sudo pacman -S --needed {}", pkgs.join(" "));
+            let mut args = vec!["pacman".into(), "-S".into(), "--needed".into()];
+            args.extend(pkgs.into_iter().map(String::from));
             return Some(InstallPlan {
                 label: "Arch Linux (pacman)".to_string(),
-                display_command: "sudo pacman -S --needed qemu-desktop edk2-ovmf virt-viewer"
-                    .to_string(),
+                display_command,
                 program: "sudo".to_string(),
-                args: vec![
-                    "pacman",
-                    "-S",
-                    "--needed",
-                    "qemu-desktop",
-                    "edk2-ovmf",
-                    "virt-viewer",
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+                args,
             });
         }
         if command_exists("apt-get") {
+            let mut pkgs = Vec::new();
+            if missing_qemu_or_ovmf {
+                pkgs.extend(["qemu-system-x86", "qemu-utils", "ovmf"]);
+            }
+            if missing_virt_viewer {
+                pkgs.push("virt-viewer");
+            }
+            let cmd = format!(
+                "sudo apt-get update && sudo apt-get install -y {}",
+                pkgs.join(" ")
+            );
             return Some(InstallPlan {
                 label: "Debian / Ubuntu (apt)".to_string(),
-                display_command:
-                    "sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-utils ovmf virt-viewer"
-                        .to_string(),
+                display_command: cmd.clone(),
                 program: "sh".to_string(),
-                args: vec![
-                    "-c",
-                    "sudo apt-get update && sudo apt-get install -y qemu-system-x86 qemu-utils ovmf virt-viewer",
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+                args: vec!["-c".to_string(), cmd],
             });
         }
         if command_exists("dnf") {
+            let mut pkgs = Vec::new();
+            if missing_qemu_or_ovmf {
+                pkgs.extend(["qemu-system-x86", "qemu-ui-gtk", "qemu-ui-sdl", "edk2-ovmf"]);
+            }
+            if missing_virt_viewer {
+                pkgs.push("virt-viewer");
+            }
+            let display_command = format!("sudo dnf install -y {}", pkgs.join(" "));
+            let mut args = vec!["dnf".into(), "install".into(), "-y".into()];
+            args.extend(pkgs.into_iter().map(String::from));
             return Some(InstallPlan {
                 label: "Fedora (dnf)".to_string(),
-                display_command:
-                    "sudo dnf install -y qemu-system-x86 qemu-ui-gtk qemu-ui-sdl edk2-ovmf virt-viewer"
-                        .to_string(),
+                display_command,
                 program: "sudo".to_string(),
-                args: vec![
-                    "dnf",
-                    "install",
-                    "-y",
-                    "qemu-system-x86",
-                    "qemu-ui-gtk",
-                    "qemu-ui-sdl",
-                    "edk2-ovmf",
-                    "virt-viewer",
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+                args,
             });
         }
         if command_exists("zypper") {
+            let mut pkgs = Vec::new();
+            if missing_qemu_or_ovmf {
+                pkgs.extend(["qemu-x86", "qemu-ovmf-x86_64"]);
+            }
+            if missing_virt_viewer {
+                pkgs.push("virt-viewer");
+            }
+            let display_command = format!("sudo zypper install -y {}", pkgs.join(" "));
+            let mut args = vec!["zypper".into(), "install".into(), "-y".into()];
+            args.extend(pkgs.into_iter().map(String::from));
             return Some(InstallPlan {
                 label: "openSUSE (zypper)".to_string(),
-                display_command: "sudo zypper install -y qemu-x86 qemu-ovmf-x86_64 virt-viewer"
-                    .to_string(),
+                display_command,
                 program: "sudo".to_string(),
-                args: vec![
-                    "zypper",
-                    "install",
-                    "-y",
-                    "qemu-x86",
-                    "qemu-ovmf-x86_64",
-                    "virt-viewer",
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+                args,
             });
         }
     }
 
     #[cfg(target_os = "macos")]
     {
-        if command_exists("brew") {
+        let _ = missing_virt_viewer;
+        if missing_qemu_or_ovmf && command_exists("brew") {
             return Some(InstallPlan {
                 label: "macOS (Homebrew)".to_string(),
                 display_command: "brew install qemu".to_string(),
                 program: "brew".to_string(),
-                args: vec!["install", "qemu"]
-                    .into_iter()
-                    .map(String::from)
-                    .collect(),
+                args: vec!["install".into(), "qemu".into()],
             });
         }
     }
@@ -1678,27 +1674,55 @@ pub fn detect_qemu_install_plan() -> Option<InstallPlan> {
     #[cfg(target_os = "windows")]
     {
         if command_exists("winget") {
-            return Some(InstallPlan {
-                label: "Windows (winget)".to_string(),
-                display_command: "winget install --id SoftwareFreedomConservancy.QEMU --exact --accept-source-agreements --accept-package-agreements"
-                    .to_string(),
-                program: "winget".to_string(),
-                args: vec![
-                    "install",
-                    "--id",
-                    "SoftwareFreedomConservancy.QEMU",
-                    "--exact",
-                    "--accept-source-agreements",
-                    "--accept-package-agreements",
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-            });
+            let qemu_cmd = "winget install --id SoftwareFreedomConservancy.QEMU --exact --accept-source-agreements --accept-package-agreements";
+            let vv_cmd = "winget install --id RedHat.VirtViewer --exact --accept-source-agreements --accept-package-agreements";
+            return match (missing_qemu_or_ovmf, missing_virt_viewer) {
+                (true, true) => {
+                    let combined = format!("{qemu_cmd} && {vv_cmd}");
+                    Some(InstallPlan {
+                        label: "Windows (winget)".to_string(),
+                        display_command: combined.clone(),
+                        program: "cmd".to_string(),
+                        args: vec!["/C".into(), combined],
+                    })
+                }
+                (true, false) => Some(InstallPlan {
+                    label: "Windows (winget)".to_string(),
+                    display_command: qemu_cmd.to_string(),
+                    program: "winget".to_string(),
+                    args: vec![
+                        "install".into(),
+                        "--id".into(),
+                        "SoftwareFreedomConservancy.QEMU".into(),
+                        "--exact".into(),
+                        "--accept-source-agreements".into(),
+                        "--accept-package-agreements".into(),
+                    ],
+                }),
+                (false, true) => Some(InstallPlan {
+                    label: "Windows (winget)".to_string(),
+                    display_command: vv_cmd.to_string(),
+                    program: "winget".to_string(),
+                    args: vec![
+                        "install".into(),
+                        "--id".into(),
+                        "RedHat.VirtViewer".into(),
+                        "--exact".into(),
+                        "--accept-source-agreements".into(),
+                        "--accept-package-agreements".into(),
+                    ],
+                }),
+                (false, false) => None,
+            };
         }
     }
 
     None
+}
+
+/// Detect the full 1-click install plan for QEMU (+ `virt-viewer` on Linux & Windows).
+pub fn detect_qemu_install_plan() -> Option<InstallPlan> {
+    detect_missing_tools_install_plan(true, cfg!(any(target_os = "linux", target_os = "windows")))
 }
 
 /// Record ONLY the tools that `kanso-try` actually added during setup (never marking pre-existing tools).
@@ -1895,19 +1919,43 @@ pub fn detect_tracked_tool_removal_plan(state: &TryState) -> Option<InstallPlan>
 
     #[cfg(target_os = "windows")]
     {
-        if state.installed_qemu && command_exists("winget") {
-            return Some(InstallPlan {
-                label: "QEMU".to_string(),
-                display_command: "winget uninstall --id SoftwareFreedomConservancy.QEMU --exact"
-                    .to_string(),
-                program: "winget".to_string(),
-                args: vec![
-                    "uninstall".into(),
-                    "--id".into(),
-                    "SoftwareFreedomConservancy.QEMU".into(),
-                    "--exact".into(),
-                ],
-            });
+        if command_exists("winget") {
+            let qemu_rm = "winget uninstall --id SoftwareFreedomConservancy.QEMU --exact";
+            let vv_rm = "winget uninstall --id RedHat.VirtViewer --exact";
+            return match (state.installed_qemu, state.installed_virt_viewer) {
+                (true, true) => {
+                    let combined = format!("{vv_rm} & {qemu_rm}");
+                    Some(InstallPlan {
+                        label: "QEMU + Virt-Viewer".to_string(),
+                        display_command: combined.clone(),
+                        program: "cmd".to_string(),
+                        args: vec!["/C".into(), combined],
+                    })
+                }
+                (false, true) => Some(InstallPlan {
+                    label: "Virt-Viewer".to_string(),
+                    display_command: vv_rm.to_string(),
+                    program: "winget".to_string(),
+                    args: vec![
+                        "uninstall".into(),
+                        "--id".into(),
+                        "RedHat.VirtViewer".into(),
+                        "--exact".into(),
+                    ],
+                }),
+                (true, false) => Some(InstallPlan {
+                    label: "QEMU".to_string(),
+                    display_command: qemu_rm.to_string(),
+                    program: "winget".to_string(),
+                    args: vec![
+                        "uninstall".into(),
+                        "--id".into(),
+                        "SoftwareFreedomConservancy.QEMU".into(),
+                        "--exact".into(),
+                    ],
+                }),
+                (false, false) => None,
+            };
         }
     }
 
@@ -1939,9 +1987,36 @@ pub fn gui_install_command(plan: &InstallPlan) -> (String, Vec<String>) {
 pub fn ensure_vm_dependencies(paths: &TryPaths, interactive: bool) -> Result<(PathBuf, PathBuf)> {
     let missing_qemu = find_qemu_tool("qemu-system-x86_64").is_none();
     let ovmf = find_ovmf_pair();
+    let wants_virt_viewer = cfg!(any(target_os = "linux", target_os = "windows"));
+    let missing_vv = wants_virt_viewer && find_remote_viewer().is_none();
 
     if !missing_qemu {
         if let Some(pair) = ovmf {
+            // If QEMU + OVMF are ready but Virt-Viewer is missing on Linux/Windows (and QEMU has SPICE),
+            // offer a quick 1-click install so fullscreen has a hover top bar & zero aspect stretching.
+            if interactive && missing_vv && qemu_has_spice() {
+                if let Some(plan) = detect_missing_tools_install_plan(false, true) {
+                    println!();
+                    println!("Recommended display viewer (`virt-viewer`) is not installed yet.");
+                    println!("It adds a hover fullscreen top bar (Exit Fullscreen / Close), live window resizing, and clipboard sharing.");
+                    println!("  {}", plan.display_command);
+                    if prompt_yes_no("Install virt-viewer now?", true)? {
+                        let before = ToolSnapshot::capture();
+                        let status = Command::new(&plan.program)
+                            .args(&plan.args)
+                            .stdin(Stdio::inherit())
+                            .stdout(Stdio::inherit())
+                            .stderr(Stdio::inherit())
+                            .status();
+                        if status.is_ok_and(|s| s.success()) {
+                            let _ = record_installed_tools(paths, before);
+                            println!("  [ok] virt-viewer installed.");
+                        } else {
+                            println!("  [warn] Could not install virt-viewer; continuing with built-in window.");
+                        }
+                    }
+                }
+            }
             return Ok(pair);
         }
     }
@@ -1953,10 +2028,13 @@ pub fn ensure_vm_dependencies(paths: &TryPaths, interactive: bool) -> Result<(Pa
     if ovmf.is_none() {
         missing_items.push("UEFI firmware (OVMF)");
     }
+    if missing_vv {
+        missing_items.push("Virt-Viewer (fullscreen top bar & live resize)");
+    }
 
     println!();
     println!("Required tools missing: {}", missing_items.join(", "));
-    if let Some(plan) = detect_qemu_install_plan() {
+    if let Some(plan) = detect_missing_tools_install_plan(true, missing_vv) {
         println!("Install command ({}):", plan.label);
         println!("  {}", plan.display_command);
         if interactive && prompt_yes_no("Install these tools now?", true)? {
@@ -2187,7 +2265,7 @@ fn run_start(paths: &TryPaths, args: &StartArgs, _json: bool) -> Result<()> {
 fn run_doctor(paths: &TryPaths, json: bool) -> Result<()> {
     let qemu_installed = find_qemu_tool("qemu-system-x86_64").is_some();
     let ovmf_found = find_ovmf_pair().is_some();
-    let virt_viewer_installed = command_exists("remote-viewer");
+    let virt_viewer_installed = find_remote_viewer().is_some();
     let default_viewer = resolve_host_viewer(ViewerMode::Auto).unwrap_or(ResolvedViewer::Sdl);
     let accel = check_host_accel();
     let total_ram = host_ram_mb();
@@ -2401,20 +2479,22 @@ fn print_friendly_launch_summary(spec: &QemuLaunchSpec, keyboard: &str) {
     println!("  Window & escape controls:");
     match spec.viewer {
         ResolvedViewer::Spice => {
-            println!("    Release mouse/keys:  Shift+F12 (or move cursor out of window)");
             println!("    Fullscreen & Exit:   Hover top edge for the toolbar, or Shift+F11");
+            println!("    Release mouse/keys:  Shift+F12 (or move cursor out of window)");
         }
         ResolvedViewer::Gtk => {
+            println!("    Fullscreen & Exit:   Ctrl+Alt+F (or View / Machine in windowed top bar)");
             println!("    Release mouse/keys:  Ctrl+Alt+G");
-            println!("    Fullscreen & Exit:   Ctrl+Alt+F, or use View / Machine in the top bar");
         }
         ResolvedViewer::Cocoa => {
+            println!(
+                "    Fullscreen & Exit:   Hover top edge for the macOS menu bar, or Ctrl+Cmd+F"
+            );
             println!("    Release mouse/keys:  Ctrl+Alt+G");
-            println!("    Fullscreen & Exit:   Use the View / Machine menu in the macOS menu bar");
         }
         ResolvedViewer::Sdl => {
+            println!("    Fullscreen & Exit:   Ctrl+Alt+F");
             println!("    Release mouse/keys:  Ctrl+Alt+G");
-            println!("    Fullscreen:          Ctrl+Alt+F");
         }
     }
     println!();
@@ -2544,13 +2624,19 @@ where
             bail!("timed out waiting for SPICE server on 127.0.0.1:{port}");
         }
 
-        let mut viewer_args = vec!["--title".to_string(), spec.title.clone()];
+        let viewer_bin = find_remote_viewer()
+            .context("`remote-viewer` (from `virt-viewer`) was not found. Install Virt-Viewer and try again.")?;
+        let mut viewer_args = vec![
+            "--title".to_string(),
+            spec.title.clone(),
+            "--hotkeys=release-cursor=shift+f12,toggle-fullscreen=shift+f11".to_string(),
+        ];
         if spec.fullscreen {
             viewer_args.push("--full-screen".to_string());
         }
         viewer_args.push(format!("spice://127.0.0.1:{port}"));
 
-        let mut viewer = Command::new("remote-viewer")
+        let mut viewer = Command::new(&viewer_bin)
             .args(&viewer_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2911,7 +2997,7 @@ mod tests {
             title: "Kanso OS Live".to_string(),
             cpus: 4,
             ram_mb: 4096,
-            width: 1440,
+            width: 1600,
             height: 900,
             ovmf_code: PathBuf::from("/usr/share/edk2/x64/OVMF_CODE.4m.fd"),
             ovmf_vars: PathBuf::from("/tmp/OVMF_VARS.fd"),
@@ -2946,7 +3032,7 @@ mod tests {
         // Intel i915-safe graphics (NEVER virtio-vga-gl or gtk,gl=on) + visible menubar
         assert!(args
             .windows(2)
-            .any(|w| w == ["-device", "virtio-vga,edid=on,xres=1440,yres=900"]));
+            .any(|w| w == ["-device", "virtio-vga,edid=on,xres=1600,yres=900"]));
         assert!(args.windows(2).any(|w| w == ["-vga", "none"]));
         assert!(args.windows(2).any(|w| {
             w == [
@@ -2996,9 +3082,13 @@ mod tests {
             ResolvedViewer::Sdl
         );
 
-        // Windows: GTK (with visual Machine/View bar) -> SDL fallback
+        // Windows: SPICE (hover fullscreen bar + live resize) -> GTK -> SDL fallback
         assert_eq!(
-            resolve_viewer_mode("windows", ViewerMode::Auto, false, false, true, false).unwrap(),
+            resolve_viewer_mode("windows", ViewerMode::Auto, true, true, true, false).unwrap(),
+            ResolvedViewer::Spice
+        );
+        assert_eq!(
+            resolve_viewer_mode("windows", ViewerMode::Auto, false, true, true, false).unwrap(),
             ResolvedViewer::Gtk
         );
         assert_eq!(

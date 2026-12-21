@@ -90,6 +90,62 @@ pub fn find_qemu_tool(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Locate `remote-viewer` (from `virt-viewer`) inside a list of Windows-style installation roots
+/// (e.g. `C:\Program Files`, `C:\Program Files (x86)`, `%LOCALAPPDATA%`).
+pub fn find_remote_viewer_in_roots(roots: &[PathBuf]) -> Option<PathBuf> {
+    let exe = "remote-viewer.exe";
+    for root in roots {
+        let direct = root.join("virt-viewer").join("bin").join(exe);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().starts_with("virtviewer"))
+            })
+            .collect();
+        // Prefer the newest versioned directory name (e.g. "VirtViewer v11.0-256").
+        dirs.sort();
+        dirs.reverse();
+        for dir in dirs {
+            let candidate = dir.join("bin").join(exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Locate `remote-viewer` (`virt-viewer`) on `PATH` or standard Windows install directories.
+pub fn find_remote_viewer() -> Option<PathBuf> {
+    if let Ok(path) = which::which("remote-viewer") {
+        return Some(path);
+    }
+    if cfg!(windows) {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for env_var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Some(val) = std::env::var_os(env_var) {
+                roots.push(PathBuf::from(val));
+            }
+        }
+        let default_pf = PathBuf::from(r"C:\Program Files");
+        if !roots.contains(&default_pf) {
+            roots.push(default_pf);
+        }
+        return find_remote_viewer_in_roots(&roots);
+    }
+    None
+}
+
 pub fn ovmf_candidates(
     os: &str,
     program_files: Option<&Path>,
@@ -550,6 +606,23 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&HypervisorBackend::None).unwrap(),
             "\"none\""
+        );
+    }
+
+    #[test]
+    fn finds_windows_remote_viewer_in_versioned_virtviewer_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let older = tmp.path().join("VirtViewer v10.0-256").join("bin");
+        let newer = tmp.path().join("VirtViewer v11.0-256").join("bin");
+        fs::create_dir_all(&older).unwrap();
+        fs::create_dir_all(&newer).unwrap();
+        fs::write(older.join("remote-viewer.exe"), b"old").unwrap();
+        let newest_exe = newer.join("remote-viewer.exe");
+        fs::write(&newest_exe, b"new").unwrap();
+
+        assert_eq!(
+            find_remote_viewer_in_roots(&[tmp.path().to_path_buf()]),
+            Some(newest_exe)
         );
     }
 }
