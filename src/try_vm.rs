@@ -603,18 +603,26 @@ fn plain_tool_path(path: &Path) -> String {
     raw
 }
 
+/// Parse the output of `qemu-system-x86_64 -spice help`.
+/// Note: QEMU exits with status `1` even when SPICE IS supported and it prints the
+/// options list, so callers must inspect output rather than checking exit code.
+pub fn parse_qemu_spice_help(stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    combined.contains("spice options:") || combined.contains("port=<")
+}
+
 /// Check whether the host `qemu-system-x86_64` binary has SPICE support compiled in.
 pub fn qemu_has_spice() -> bool {
     let Some(qemu_bin) = find_qemu_tool("qemu-system-x86_64") else {
         return false;
     };
-    Command::new(qemu_bin)
-        .args(["-spice", "help"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let Ok(out) = Command::new(qemu_bin).args(["-spice", "help"]).output() else {
+        return false;
+    };
+    parse_qemu_spice_help(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    )
 }
 
 /// Check whether `qemu-system-x86_64 -display help` advertises a display backend (e.g. `gtk`, `cocoa`, `sdl`).
@@ -3332,5 +3340,18 @@ const LATEST = {
 
         let offline = format_curl_download_error(Some(6), "Could not resolve host");
         assert!(offline.contains("internet connection"));
+    }
+
+    #[test]
+    fn parses_qemu_spice_help_regardless_of_exit_code() {
+        assert!(parse_qemu_spice_help(
+            "spice options:\n  addr=<str>\n  port=<num>\n",
+            ""
+        ));
+        assert!(!parse_qemu_spice_help(
+            "",
+            "qemu-system-x86_64: -spice: invalid option\n"
+        ));
+        assert!(!parse_qemu_spice_help("", ""));
     }
 }
