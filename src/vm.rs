@@ -940,15 +940,12 @@ fn init_golden(
             println!(
                 "Running zero-touch unattended Kanso OS installation into golden base image..."
             );
-            println!("  ISO:       {}", iso_abs.display());
+            println!("  ISO:  {}", iso_abs.display());
             println!(
-                "  Disk:      {} (grows as needed, up to {disk_gb} GiB)",
+                "  Disk: {} (grows as needed, up to {disk_gb} GiB)",
                 disk.display()
             );
-            println!("  Log:       {}", install_log.display());
-            println!(
-                "  Live view: vnc://127.0.0.1:{vnc_port} (optional — open in a VNC viewer to watch)"
-            );
+            println!("  Log:  {}", install_log.display());
         }
     }
 
