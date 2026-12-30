@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Suggest an improvement for kanso-try or kanso-lab
+about: Suggest an improvement for kanso-lab
 title: "[Feature]: "
 labels: enhancement
 ---

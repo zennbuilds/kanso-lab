@@ -7,7 +7,7 @@ Fixes #
 - [ ] `cargo fmt --all -- --check` passes
 - [ ] `cargo clippy --all-targets --locked -- -D warnings` passes
 - [ ] `cargo test --locked` passes (with focused regression tests added/updated)
-- [ ] `shellcheck init.sh try.sh docker/entrypoint.sh` passes (if shell scripts changed)
+- [ ] `shellcheck init.sh docker/entrypoint.sh` passes (if shell scripts changed)
 
 ## Platform / live notes
 <!-- Note which OS/hypervisor was tested live (Linux KVM, Windows WHPX, macOS HVF/TCG, Docker sandbox), or write "N/A". -->

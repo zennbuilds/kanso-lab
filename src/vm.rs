@@ -15,6 +15,10 @@ use crate::cidata::{write_autoinstall_cidata_iso, write_try_live_cidata_iso, Aut
 use crate::cli::{MouseButton, VmCommand};
 use crate::doctor::{detect_hypervisor, find_ovmf_pair, find_qemu_tool};
 use crate::grid::{crop_png, diff_png, overlay_grid_png, parse_crop_rect, DiffReport};
+use crate::iso::{
+    discover_isos_in_dirs, download_iso_release_to_dir, iso_filename_from_url,
+    resolve_latest_iso_release, DownloadProgress, IsoRelease,
+};
 use crate::paths::{
     default_capture_path, resolve_repo_root, validate_name, validate_resolution, GoldenMeta,
     LabPaths, VmLease,
@@ -25,10 +29,6 @@ use crate::sandbox;
 use crate::sync::{
     build_ustar_archive, compute_sync_delta, load_manifest, save_manifest,
     vm_apply_synced_files_script,
-};
-use crate::try_vm::{
-    discover_isos_in_dirs, download_iso_release_with_progress, iso_filename_from_url,
-    resolve_latest_iso_release, DownloadProgress, IsoRelease, TryPaths,
 };
 use crate::util::{
     combo_to_wtype_args, command_exists, format_bytes, pick_free_port, pick_free_port_at_least,
@@ -613,7 +613,7 @@ fn ensure_ssh_key(paths: &LabPaths) -> Result<(PathBuf, Option<String>)> {
 /// Resolve an ISO for `vm init`: explicit `--iso`, `--iso-url`, cached local ISO, or auto-download latest release.
 /// Returns `(iso_path, owned_by_kanso_lab)` where `owned_by_kanso_lab` is true only when the ISO
 /// lives in `kanso-lab`'s own ISO cache (so it can be safely removed after `base.qcow2` is built
-/// without touching user-supplied `--iso` files, `~/Downloads`, or `kanso-try`'s cache).
+/// without touching user-supplied `--iso` files or `~/Downloads`).
 fn resolve_init_iso(
     paths: &LabPaths,
     iso: Option<&Path>,
@@ -626,13 +626,8 @@ fn resolve_init_iso(
         return Ok((abs, false));
     }
 
-    let dl_paths = TryPaths {
-        config_dir: paths.config_dir.clone(),
-        cache_dir: paths.vm_dir(),
-        bin_dir: paths.bin_dir.clone(),
-        downloads_dir: dirs::download_dir()
-            .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Downloads")),
-    };
+    let downloads_dir = dirs::download_dir()
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Downloads"));
 
     if let Some(url) = iso_url {
         let file_name = iso_filename_from_url(url)?;
@@ -649,18 +644,17 @@ fn resolve_init_iso(
             println!("Downloading Kanso OS ISO from {url}...");
         }
         let mut progress = IsoProgressPrinter::new(!json_out);
-        let path = download_iso_release_with_progress(&dl_paths, &release, |prog| {
+        let path = download_iso_release_to_dir(&paths.vm_iso_dir(), &release, |prog| {
             progress.update(&prog);
         })?;
         return Ok((path, true));
     }
 
     // Check existing caches before downloading.
-    let mut search_dirs = vec![(paths.vm_iso_dir(), "kanso-lab cache")];
-    if let Ok(tp) = TryPaths::resolve() {
-        search_dirs.push((tp.iso_dir(), "kanso-try cache"));
-        search_dirs.push((tp.downloads_dir, "Downloads"));
-    }
+    let search_dirs = vec![
+        (paths.vm_iso_dir(), "kanso-lab cache"),
+        (downloads_dir, "Downloads"),
+    ];
     let found = discover_isos_in_dirs(&search_dirs);
     if let Some(first) = found.first() {
         if !json_out {
@@ -685,7 +679,7 @@ fn resolve_init_iso(
         );
     }
     let mut progress = IsoProgressPrinter::new(!json_out);
-    let path = download_iso_release_with_progress(&dl_paths, &release, |prog| {
+    let path = download_iso_release_to_dir(&paths.vm_iso_dir(), &release, |prog| {
         progress.update(&prog);
     })?;
     Ok((path, true))

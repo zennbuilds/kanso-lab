@@ -1,6 +1,6 @@
 [package]
 name = "kanso-lab"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight headless Wayland sandbox and KVM VM harness for Kanso OS development"
@@ -9,10 +9,6 @@ repository = "https://github.com/zennbuilds/kanso-lab"
 [[bin]]
 name = "kanso-lab"
 path = "src/main.rs"
-
-[[bin]]
-name = "kanso-try"
-path = "src/bin/kanso-try.rs"
 
 [dependencies]
 anyhow = "1"

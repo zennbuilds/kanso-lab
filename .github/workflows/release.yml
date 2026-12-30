@@ -61,7 +61,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          for name in kanso-lab kanso-try; do
+          for name in kanso-lab; do
             bin="${name}${{ matrix.ext }}"
             cp "target/${{ matrix.target }}/release/${bin}" "dist/${bin}"
             tar -C dist -czf "dist/${name}-${{ matrix.target }}.tar.gz" "${bin}"
@@ -73,13 +73,12 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          foreach ($name in @("kanso-lab", "kanso-try")) {
+          foreach ($name in @("kanso-lab")) {
             $bin = "$name${{ matrix.ext }}"
             Copy-Item "target/${{ matrix.target }}/release/$bin" "dist/$bin"
             Compress-Archive -Path "dist/$bin" -DestinationPath "dist/$name-${{ matrix.target }}.zip"
             Remove-Item "dist/$bin"
           }
-          Copy-Item "target/${{ matrix.target }}/release/kanso-try.exe" "dist/kanso-try-${{ matrix.target }}.exe"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -99,7 +98,7 @@ jobs:
 
       - name: Generate SHA256SUMS
         working-directory: artifacts
-        run: sha256sum kanso-lab-* kanso-try-* > SHA256SUMS
+        run: sha256sum kanso-lab-* > SHA256SUMS
 
       - name: Create GitHub Release
         env:

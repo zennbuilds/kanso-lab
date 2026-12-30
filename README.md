@@ -1,52 +1,18 @@
 # Kanso Lab
 
-Tools to try [Kanso OS](https://github.com/zennbuilds/kanso-os) effortlessly or test changes in isolated environments:
+Tools to develop and test [Kanso OS](https://github.com/zennbuilds/kanso-os) in isolated environments:
 
-- **Try Kanso OS (`kanso-try`)** — Minimal, zero-clutter Live launcher for anyone who wants to try Kanso OS in a temporary virtual machine on Linux, Windows, or macOS (one-click QEMU setup, automatic ISO download + SHA-256 verification, auto-boot straight into the live desktop with your keyboard layout, and one-click clean uninstallation).
 - **Sandbox (`kanso-lab sandbox`)** — Headless Wayland (`wlroots`/`sway` + `pixman`) + GTK4 + `gtk4-layer-shell` + AT-SPI2 containers (~150–200 MB RAM, starts in ~1 second, zero-copy read-only repo bind mounts). Run 15+ isolated sandboxes in parallel on **Linux, Windows, and macOS (including Apple Silicon M-series)** with Docker — no GPU or hypervisor required.
 - **VM (`kanso-lab vm`)** — Zero-touch unattended official-ISO QEMU virtual machines with real Hyprland, systemd, instant 2 GiB CoW overlays (`virtio-balloon` + `virtio-rng`), zero-SSH QEMU Guest Agent (QGA) control, QMP hardware HID input (works in installer TUI, greeter, and Hyprland), incremental delta sync, and lock-safe RAM-budgeted parallel slot queueing. Hardware-accelerated on **Linux (KVM)**, **Windows (WHPX)**, and **Intel macOS (HVF)**.
 
 ## Platform Support
 
-| Platform | Sandbox (`kanso-lab sandbox`) | VM (`kanso-lab vm` / `kanso-try`) |
+| Platform | Sandbox (`kanso-lab sandbox`) | VM (`kanso-lab vm`) |
 | --- | --- | --- |
 | **Linux** (`x86_64` / `aarch64`) | Supported (Docker) | Hardware-accelerated on `x86_64` via **KVM** (`/dev/kvm`) |
 | **Windows** (`x86_64`) | Supported (Docker Desktop) | Hardware-accelerated via **WHPX** (Windows Hypervisor Platform) |
 | **macOS — Intel** (`x86_64`) | Supported (Docker / OrbStack / Colima) | Hardware-accelerated via **HVF** (Hypervisor.framework) |
 | **macOS — Apple Silicon** (`aarch64` / M-series) | Supported (Docker / OrbStack / Colima) | No native `x86_64` hardware virtualization (use `sandbox`; `--allow-tcg` / software emulation is slower) |
-
-## Try Kanso OS (`kanso-try`)
-
-Run one command to open the visual **Try Kanso OS** launcher (nothing on your PC is changed, and no desktop or Start Menu clutter is added):
-
-Linux / macOS:
-```bash
-curl -fsSL https://raw.githubusercontent.com/zennbuilds/kanso-lab/main/try.sh | bash
-```
-
-Windows (PowerShell):
-```powershell
-irm https://raw.githubusercontent.com/zennbuilds/kanso-lab/main/try.ps1 | iex
-```
-
-From a local checkout (requires Rust):
-```bash
-KANSO_TRY_FROM_SOURCE=1 ./try.sh
-```
-
-What `kanso-try` gives you out of the box:
-- **Zero-prompt Live boot** — Automatically downloads and verifies the latest official Kanso OS ISO, applies your detected keyboard layout, and boots straight into the live desktop.
-- **Smooth window & fullscreen top bar on every OS** — Hardware acceleration (`kvm` / `whpx` / `hvf`), SPICE + `virt-viewer` on Linux and Windows (hover fullscreen exit bar, live aspect-preserving window resize via `spice-vdagent`, and clipboard sharing), and native Cocoa hover menu bar on macOS.
-- **Minimal footprint & clean uninstall** — No persistent VM disks or desktop icons. When you finish trying Kanso OS, click **Uninstall** (or run `kanso-try uninstall`) to remove the cached ISO, binary, PATH entry, and optionally only the tools that `kanso-try` installed.
-
-Common commands (100% synced between GUI and CLI):
-```bash
-kanso-try                  # Open visual Try Kanso OS launcher
-kanso-try --cli            # Terminal launcher (same flow, no browser needed)
-kanso-try start            # Boot Kanso OS Live immediately (--keyboard de, --fullscreen, --iso <path>)
-kanso-try doctor           # Check QEMU, OVMF, viewer, hardware acceleration, and cached ISO
-kanso-try uninstall        # Cleanly remove cached ISO, binary, PATH entry, and optionally installed tools
-```
 
 ## Developer & Agent Setup (`kanso-lab`)
 
